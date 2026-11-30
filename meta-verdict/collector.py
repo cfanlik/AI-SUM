@@ -295,9 +295,18 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                 t.market_cap_usd = row_market["market_cap_usd"] or 0.0
                 t.fdv_usd = row_market["fdv_usd"] or 0.0
 
-            # 新增: 1-7天新激活地址时态统计
+            # 新增: 1-7天新激活地址时态统计（与全仓统一：剔除 CEX / DEX池 / 合约基础设施地址）
             try:
-                row_fresh = conn.execute("""
+                bh_cols_set = {
+                    r[1] for r in conn.execute("PRAGMA src.table_info(bubblemap_holders)").fetchall()
+                }
+                infra_clauses = [
+                    f"AND COALESCE({ic}, 0) = 0"
+                    for ic in ("is_cex", "is_dex", "is_contract")
+                    if ic in bh_cols_set
+                ]
+                infra_sql = ("\n                      " + "\n                      ".join(infra_clauses)) if infra_clauses else ""
+                row_fresh = conn.execute(f"""
                     SELECT 
                         COUNT(CASE WHEN first_activity_date IS NOT NULL AND first_activity_date != '' 
                                         AND (julianday(snapshot_time) - julianday(first_activity_date)) >= 0 
@@ -322,7 +331,7 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                     WHERE chain = ? AND token_address = ?
                       AND snapshot_time = (
                           SELECT MAX(snapshot_time) FROM src.bubblemap_holders WHERE chain = ? AND token_address = ?
-                      )
+                      ){infra_sql}
                 """, (t.chain, t.token_address, t.chain, t.token_address)).fetchone()
                 if row_fresh:
                     t.fresh_1_7d_count = row_fresh["fresh_1_7d_count"] or 0
@@ -659,28 +668,44 @@ def save_meta_result(conn: sqlite3.Connection, result: dict):
 # ── hop2 跟踪采集 ──
 
 def ensure_hop2_tracking_table(conn: sqlite3.Connection):
-    """确保 hop2_tracking 表存在"""
+    """确保 hop2_tracking 表存在并幂等扩展第七屏真金巨鲸与接力持久化列"""
     conn.execute("""CREATE TABLE IF NOT EXISTS hop2_tracking (
-        id              INTEGER PRIMARY KEY AUTOINCREMENT,
-        scan_time       TEXT NOT NULL,
-        chain           TEXT NOT NULL DEFAULT 'bsc',
-        token_address   TEXT NOT NULL,
-        token_symbol    TEXT,
-        total_holders   INTEGER DEFAULT 0,
-        acc_count       INTEGER DEFAULT 0,
-        hop2_high_count INTEGER DEFAULT 0,
-        hop2_acc_count  INTEGER DEFAULT 0,
-        tier_98_count   INTEGER DEFAULT 0,
-        tier_90_count   INTEGER DEFAULT 0,
-        tier_30_count   INTEGER DEFAULT 0,
-        tier_80_count   INTEGER DEFAULT 0,
-        entity_count    INTEGER DEFAULT 0,
-        unique_entities INTEGER DEFAULT 0,
-        hop2_acc_pct    REAL DEFAULT 0,
-        hop2_avg        REAL DEFAULT 0,
-        price_usd       REAL DEFAULT 0,
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        scan_time           TEXT NOT NULL,
+        chain               TEXT NOT NULL DEFAULT 'bsc',
+        token_address       TEXT NOT NULL,
+        token_symbol        TEXT,
+        total_holders       INTEGER DEFAULT 0,
+        acc_count           INTEGER DEFAULT 0,
+        hop2_high_count     INTEGER DEFAULT 0,
+        hop2_acc_count      INTEGER DEFAULT 0,
+        tier_98_count       INTEGER DEFAULT 0,
+        tier_90_count       INTEGER DEFAULT 0,
+        tier_30_count       INTEGER DEFAULT 0,
+        tier_80_count       INTEGER DEFAULT 0,
+        entity_count        INTEGER DEFAULT 0,
+        unique_entities     INTEGER DEFAULT 0,
+        hop2_acc_pct        REAL DEFAULT 0,
+        hop2_avg            REAL DEFAULT 0,
+        price_usd           REAL DEFAULT 0,
+        whale_10k_count     INTEGER DEFAULT 0,
+        whale_10k_total_usd REAL DEFAULT 0,
+        whale_10k_hold_pct  REAL DEFAULT 0,
+        handover_span_days  INTEGER DEFAULT 0,
+        handover_usd        REAL DEFAULT 0,
         UNIQUE(token_address, scan_time)
     )""")
+    for col, typedef in (
+        ("whale_10k_count", "INTEGER DEFAULT 0"),
+        ("whale_10k_total_usd", "REAL DEFAULT 0"),
+        ("whale_10k_hold_pct", "REAL DEFAULT 0"),
+        ("handover_span_days", "INTEGER DEFAULT 0"),
+        ("handover_usd", "REAL DEFAULT 0"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE hop2_tracking ADD COLUMN {col} {typedef}")
+        except Exception:
+            pass
     conn.commit()
 
 
@@ -717,6 +742,15 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
     except Exception as e:
         logger.warning(f"[HOP2] 预加载 token_names 快照时间失败: {e}")
 
+    bh_cols = set()
+    try:
+        bh_cols = {r[1] for r in sum_conn.execute("PRAGMA src.table_info(bubblemap_holders)").fetchall()}
+    except Exception:
+        pass
+    h2_infra_sql = "".join(
+        f" AND COALESCE({ic}, 0) = 0" for ic in ("is_cex", "is_contract") if ic in bh_cols
+    )
+
     saved = 0
     for t in tokens:
         chain = t["chain"]
@@ -725,7 +759,7 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
         
         target_snap = latest_snaps.get((chain, addr))
         if target_snap:
-            row = sum_conn.execute("""
+            row = sum_conn.execute(f"""
                 SELECT
                     COUNT(*)                                                              AS total_holders,
                     COALESCE(SUM(is_accumulating), 0)                                     AS acc_count,
@@ -745,10 +779,10 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
                              THEN 1 ELSE 0 END)                                           AS tier_80_count,
                     AVG(CASE WHEN is_accumulating = 1 THEN dex_ratio_hop2 END)            AS hop2_avg
                 FROM src.bubblemap_holders
-                WHERE chain = ? AND token_address = ? AND snapshot_time = ?
+                WHERE chain = ? AND token_address = ? AND snapshot_time = ?{h2_infra_sql}
             """, [chain, addr, target_snap]).fetchone()
         else:
-            row = sum_conn.execute("""
+            row = sum_conn.execute(f"""
                 SELECT
                     COUNT(*)                                                              AS total_holders,
                     COALESCE(SUM(is_accumulating), 0)                                     AS acc_count,
@@ -771,7 +805,7 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
                 WHERE chain = ? AND token_address = ?
                   AND snapshot_time = (
                       SELECT MAX(snapshot_time) FROM src.bubblemap_holders WHERE chain = ? AND token_address = ?
-                  )
+                  ){h2_infra_sql}
             """, [chain, addr, chain, addr]).fetchone()
         
         if not row or (row["total_holders"] or 0) == 0:
@@ -816,3 +850,43 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
         pass
     logger.info(f"[HOP2] hop2_tracking 写入 {saved}/{len(tokens)} 条")
     return saved
+
+
+def update_hop2_screen7_metrics(sum_conn: sqlite3.Connection, scan_time: str, screen7_data: list[dict]) -> int:
+    """将第七屏真实大额 Hop-2 (>= $10,000) 与长期仓位接力数据持久化同步回写至 hop2_tracking"""
+    if not screen7_data:
+        return 0
+    ensure_hop2_tracking_table(sum_conn)
+    updated = 0
+    for item in screen7_data:
+        addr = str(item.get("token_address") or "").strip()
+        if not addr:
+            continue
+        chain = str(item.get("chain") or "bsc").strip()
+        sym = str(item.get("symbol") or "").strip()
+        whales = item.get("whales") or []
+        w_cnt = int(len(whales))
+        tot_usd = float(item.get("total_usd") or 0.0)
+        tot_pct = float(item.get("total_pct") or 0.0)
+        ho = item.get("handover") or {}
+        ho_days = int(ho.get("span_days") or 0) if isinstance(ho, dict) else 0
+        ho_usd = float(ho.get("effective_usd") or 0.0) if isinstance(ho, dict) else 0.0
+
+        sum_conn.execute("""
+            INSERT OR IGNORE INTO hop2_tracking (scan_time, chain, token_address, token_symbol)
+            VALUES (?, ?, ?, ?)
+        """, (scan_time, chain, addr, sym))
+        cur = sum_conn.execute("""
+            UPDATE hop2_tracking
+            SET whale_10k_count = ?,
+                whale_10k_total_usd = ?,
+                whale_10k_hold_pct = ?,
+                handover_span_days = ?,
+                handover_usd = ?
+            WHERE LOWER(token_address) = LOWER(?) AND scan_time = ?
+        """, (w_cnt, round(tot_usd, 2), round(tot_pct, 4), ho_days, round(ho_usd, 2), addr, scan_time))
+        if cur.rowcount:
+            updated += cur.rowcount
+    sum_conn.commit()
+    logger.info(f"[HOP2-S7] 第七屏真金与接力持久化更新 {updated} 条")
+    return updated

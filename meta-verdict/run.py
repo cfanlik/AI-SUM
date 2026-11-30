@@ -32,7 +32,7 @@ if str(_root_dir) not in sys.path:
     sys.path.insert(0, str(_root_dir))
 
 import config
-from collector import get_connection, ensure_tables, collect_all_tokens, save_meta_result, ensure_hop2_tracking_table, collect_hop2_tracking
+from collector import get_connection, ensure_tables, collect_all_tokens, save_meta_result, ensure_hop2_tracking_table, collect_hop2_tracking, update_hop2_screen7_metrics
 from arbitrator import run_arbitration, arbitrate
 from trend_analyzer import analyze_trend
 from report_generator import generate_report
@@ -235,6 +235,10 @@ def main():
 
         screen7_data.sort(key=lambda x: (1 if x["handover"] else 0, x["total_usd"]), reverse=True)
         logger.info(f"第七屏数据构建完成: {len(screen7_data)} 个标的命中")
+        try:
+            update_hop2_screen7_metrics(conn, scan_time, screen7_data)
+        except Exception as _s7e:
+            logger.warning(f"第七屏摘要回写 hop2_tracking 异常: {_s7e}")
     except Exception as e:
         logger.error(f"第七屏扫描失败: {e}", exc_info=True)
 
