@@ -12,6 +12,11 @@ for _p in (_MV_DIR, _AS_DIR):
         sys.path.insert(0, _p)
 from futures_helper import get_full_futures_scan_time
 import market_context
+from gecko_price_resolver import (
+    get_gecko_window_bounds,
+    query_gecko_price_in_window,
+    resolve_archived_entry_from_history,
+)
 
 SRC_DB = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
 SUM_DB = os.environ.get("SUM_DB_PATH", "/opt/AI-SUM/select-sum.db")
@@ -142,14 +147,26 @@ def w4_portfolio(sumdb, srcdb, start, end):
     if not rows:
         lines.append("> 无 ACC 信号\n")
         return "\n".join(lines)
+    gecko_min_t, _ = get_gecko_window_bounds(srcdb)
     positions = []
+    skipped_truncated = 0
     for r in rows:
         sym, addr = r["token_symbol"], r["token_address"]
-        entry_p = srcdb.execute("SELECT price_usd FROM gecko_market_data WHERE token_address=? AND scan_time>=? ORDER BY scan_time LIMIT 1", (addr, r["first_signal"])).fetchone()
-        exit_p = srcdb.execute("SELECT price_usd FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 1", (addr,)).fetchone()
-        if not entry_p or not exit_p or entry_p["price_usd"] <= 0: continue
-        ret = (exit_p["price_usd"] - entry_p["price_usd"]) / entry_p["price_usd"] * 100
-        positions.append({"sym": sym, "entry": entry_p["price_usd"], "exit": exit_p["price_usd"], "ret": ret})
+        sig_raw = (r["first_signal"] or "")[:19].replace("T", " ").split("+")[0]
+        try:
+            sd = datetime.strptime(sig_raw, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            continue
+        entry_val = query_gecko_price_in_window(srcdb, addr, sd, hours_before=24, hours_after=48)
+        if entry_val is None:
+            arch = resolve_archived_entry_from_history(sumdb, addr, sym, gecko_min_t)
+            entry_val = arch["entry"] if arch else None
+        exit_p = srcdb.execute("SELECT price_usd FROM gecko_market_data WHERE token_address=? AND price_usd>0 ORDER BY scan_time DESC LIMIT 1", (addr,)).fetchone()
+        if not entry_val or entry_val <= 0 or not exit_p or exit_p["price_usd"] <= 0:
+            skipped_truncated += 1
+            continue
+        ret = (exit_p["price_usd"] - entry_val) / entry_val * 100
+        positions.append({"sym": sym, "entry": entry_val, "exit": exit_p["price_usd"], "ret": ret})
     if not positions:
         lines.append("> 无有效持仓\n")
         return "\n".join(lines)
@@ -157,7 +174,7 @@ def w4_portfolio(sumdb, srcdb, start, end):
     port_ret = sum(p["ret"] for p in positions) / n
     win = sum(1 for p in positions if p["ret"] > 0)
     mdd = min(p["ret"] for p in positions)
-    lines.append(f"- 持仓数: **{n}** | 等权周收益: **{port_ret:+.1f}%** | 胜率: **{win/n*100:.0f}%** | 最差单币: **{mdd:+.1f}%**\n")
+    lines.append(f"- 持仓数: **{n}** (缺历史行情跳过 {skipped_truncated}) | 等权周收益: **{port_ret:+.1f}%** | 胜率: **{win/n*100:.0f}%** | 最差单币: **{mdd:+.1f}%**\n")
     # BTC 对比
     btc_p = srcdb.execute("SELECT price_usd FROM gecko_market_data WHERE LOWER(token_address) LIKE '%btc%' ORDER BY scan_time DESC LIMIT 1").fetchone()
     lines.append("| 代币 | 入场价 | 当前价 | 收益 |")

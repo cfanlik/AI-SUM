@@ -56,8 +56,10 @@ def _analyze_token(conn, chain: str, addr: str, sym: str):
     dr = detect_drift(first_holders, latest_holders, acc_stats,
                       first_snap, last_snap, len(snapshots))
 
-    # 评分 & Gecko
+    # 评分 & Gecko（优先历史非空 token_scores；空表或缺失时实时从 latest_holders 聚合 S3 指标）
     scores = db_loader.load_latest_scores(conn, addr, chain=chain)
+    if scores is None:
+        scores = db_loader.compute_live_scores_from_holders(latest_holders)
     gecko = db_loader.load_latest_gecko(conn, addr, chain=chain)
 
     # 裁决

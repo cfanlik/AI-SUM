@@ -341,23 +341,16 @@ def _fetch_all_lock_stats() -> list[dict]:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15.0)
         cursor = conn.cursor()
 
-        # 1. Fetch active tokens (兼容空表或缺失 token_scores，回退到 token_names 活跃 BM 代币)
+        # 1. 直接读取 token_names 活跃 BM 代币（token_scores 已退场，避免多余空表扫描）
         candidates = []
         try:
-            cursor.execute("SELECT DISTINCT chain, token_address FROM token_scores;")
+            cursor.execute(
+                "SELECT DISTINCT chain, token_address FROM token_names "
+                "WHERE bm_last_snapshot IS NOT NULL AND TRIM(bm_last_snapshot) != '';"
+            )
             candidates = cursor.fetchall()
         except sqlite3.Error:
             candidates = []
-
-        if not candidates:
-            try:
-                cursor.execute(
-                    "SELECT DISTINCT chain, token_address FROM token_names "
-                    "WHERE bm_last_snapshot IS NOT NULL AND TRIM(bm_last_snapshot) != '';"
-                )
-                candidates = cursor.fetchall()
-            except sqlite3.Error:
-                candidates = []
 
         if not candidates:
             conn.close()

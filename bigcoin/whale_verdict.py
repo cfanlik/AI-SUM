@@ -96,9 +96,17 @@ def evaluate(
     # ════════════════════════════════════════
     # S3: 吸筹反向 (weight=8)
     # ════════════════════════════════════════
-    acc_pct_real = (scores or {}).get("acc_pct_real", 100) or 100
-    composite = (scores or {}).get("composite", 100) or 100
-    dex_pct = (scores or {}).get("direct_dex_acc_pct", 100) or 100
+    if scores is None:
+        acc_pct_real = 100.0
+        composite = 100.0
+        dex_pct = 100.0
+    else:
+        raw_acc = scores.get("acc_pct_real")
+        raw_comp = scores.get("composite")
+        raw_dex = scores.get("direct_dex_acc_pct")
+        acc_pct_real = float(raw_acc) if raw_acc is not None else 100.0
+        composite = float(raw_comp) if raw_comp is not None else 100.0
+        dex_pct = float(raw_dex) if raw_dex is not None else None
 
     sigs.append(_sig("S3", "low_acc_pct", 2,
                       acc_pct_real < config.LOW_ACC_PCT,
@@ -107,8 +115,8 @@ def evaluate(
                       composite < config.LOW_COMPOSITE,
                       f"composite={composite:.1f}"))
     sigs.append(_sig("S3", "low_dex_purity", 2,
-                      dex_pct < config.LOW_DEX_PCT,
-                      f"dex_acc={dex_pct:.1f}%"))
+                      dex_pct is not None and dex_pct < config.LOW_DEX_PCT,
+                      f"dex_acc={dex_pct:.1f}%" if dex_pct is not None else "dex_ratio缺失"))
 
     # acc_freefall: acc_pct 首末下降 >80%
     freefall = False

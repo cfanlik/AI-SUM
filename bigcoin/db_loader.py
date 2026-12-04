@@ -63,7 +63,88 @@ def load_top_holders(conn, addr: str, snapshot: str, limit: int = 300, chain: st
     return [dict(r) for r in rows]
 
 
+def has_nonempty_token_scores(conn) -> bool:
+    """O(1) 探测 src.token_scores 是否存在且非空，避免对已保壳清空的表发全循环空查询。"""
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM src.sqlite_master WHERE type='table' AND name='token_scores'"
+        ).fetchone()
+        if not row:
+            return False
+        return bool(conn.execute("SELECT EXISTS(SELECT 1 FROM src.token_scores LIMIT 1)").fetchone()[0])
+    except Exception:
+        return False
+
+
+def compute_live_scores_from_holders(latest_holders: list[dict]) -> dict:
+    """由 latest_holders 实时聚合 S3 所需的 acc_pct_real / composite / direct_dex_acc_pct。"""
+    if not latest_holders:
+        return {
+            "acc_pct_real": 0.0,
+            "composite": 0.0,
+            "direct_dex_acc_pct": None,
+            "source": "live_holders",
+        }
+
+    real_users = 0
+    acc_h = 0
+    only_buy_cnt = 0
+    acc_scores: list[float] = []
+    direct_dex_cnt = 0
+    has_dex_field = False
+
+    for h in latest_holders:
+        is_real = not (
+            (h.get("is_cex") or 0)
+            or (h.get("is_dex") or 0)
+            or (h.get("is_contract") or 0)
+            or (h.get("is_supernode") or 0)
+        )
+        if is_real:
+            real_users += 1
+        if (h.get("is_accumulating") or 0) == 1:
+            acc_h += 1
+            if (h.get("sell_amt_usd") or 0) == 0 and (h.get("buy_amt_usd") or 0) > 0:
+                only_buy_cnt += 1
+            sc = h.get("acc_score")
+            if sc is not None and float(sc) > 0:
+                acc_scores.append(float(sc))
+            dr = h.get("dex_ratio")
+            if dr is not None:
+                has_dex_field = True
+                if float(dr) >= 0.5:
+                    direct_dex_cnt += 1
+        elif h.get("dex_ratio") is not None:
+            has_dex_field = True
+
+    acc_pct_real = round(100.0 * acc_h / real_users, 1) if real_users > 0 else 0.0
+    only_buy_pct = round(100.0 * only_buy_cnt / acc_h, 1) if acc_h > 0 else 0.0
+    avg_acc = (sum(acc_scores) / len(acc_scores)) if acc_scores else 0.0
+
+    if not has_dex_field:
+        direct_dex_acc_pct = None
+    elif acc_h > 0:
+        direct_dex_acc_pct = round(100.0 * direct_dex_cnt / acc_h, 1)
+    else:
+        direct_dex_acc_pct = 0.0
+
+    composite = (
+        min(100.0, round(avg_acc * 0.55 + min(acc_pct_real, 40.0) * 0.75 + only_buy_pct * 0.15, 1))
+        if acc_h > 0
+        else 0.0
+    )
+
+    return {
+        "acc_pct_real": acc_pct_real,
+        "composite": composite,
+        "direct_dex_acc_pct": direct_dex_acc_pct,
+        "source": "live_holders",
+    }
+
+
 def load_latest_scores(conn, addr: str, chain: str = "") -> dict | None:
+    if not has_nonempty_token_scores(conn):
+        return None
     if chain:
         row = conn.execute(
             "SELECT * FROM src.token_scores "

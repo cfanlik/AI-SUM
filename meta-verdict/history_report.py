@@ -20,6 +20,10 @@ import statistics
 from datetime import datetime, timedelta
 from pathlib import Path
 from collections import defaultdict
+from gecko_price_resolver import (
+    get_gecko_window_bounds,
+    resolve_signal_backtest_prices,
+)
 import math
 
 SRC_DB = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
@@ -97,9 +101,12 @@ def backtest_watchlist(src, sumdb):
         FROM watchlist WHERE signal_level IN ('DIAMOND','RED','YELLOW')
     """).fetchall()
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    now_dt = datetime.now()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    gecko_min_time, _ = get_gecko_window_bounds(src)
     results = []
     skipped_today = 0
+    truncated_no_entry = 0
 
     for t in tokens:
         addr = t["token_address"]
@@ -108,7 +115,6 @@ def backtest_watchlist(src, sumdb):
         # P-FIX: 用 find_first_signal 替代 last_updated
         first_seen = find_first_signal(sumdb, sym, addr)
         if not first_seen:
-            # fallback 到 last_updated
             first_seen = t["last_updated"]
 
         sig_date = first_seen[:19].replace("T", " ").split("+")[0]
@@ -122,123 +128,28 @@ def backtest_watchlist(src, sumdb):
             skipped_today += 1
             continue
 
-        # 入场价 (带链式时间最接近兜底价格)
-        p0 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, sig_date)
-        ).fetchone()
-        
-        if not p0 or p0[0] <= 0:
-            # 链式时序最接近兜底价格 (找离信号时间绝对差最小的非 0 价格)
-            p0_fb = src.execute(
-                "SELECT price_usd FROM gecko_market_data "
-                "WHERE token_address=? AND price_usd>0 "
-                "ORDER BY ABS(strftime('%s', scan_time) - strftime('%s', ?)) LIMIT 1",
-                (addr, sig_date)
-            ).fetchone()
-            if p0_fb and p0_fb[0] > 0:
-                entry = p0_fb[0]
-            else:
-                continue
-        else:
-            entry = p0[0]
-
-        # 1d 后价格
-        d1 = (sd + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-        p1 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d1)
-        ).fetchone()
-
-        # 3d 后价格
-        d3 = (sd + timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
-        p3 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d3)
-        ).fetchone()
-
-        # MDD: 信号后所有价格中的最低点
-        all_prices = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0",
-            (addr, sig_date)
-        ).fetchall()
-        mdd = None
-        if all_prices and entry > 0:
-            min_price = min(p[0] for p in all_prices)
-            mdd = (min_price - entry) / entry * 100
-
-        # 7d 后价格
-        d7 = (sd + timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-        p7 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d7)
-        ).fetchone()
-
-        # 14d 后价格
-        d14 = (sd + timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
-        p14 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d14)
-        ).fetchone()
-
-        # 最新价格
-        pnow = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND price_usd>0 "
-            "ORDER BY scan_time DESC LIMIT 1", (addr,)
-        ).fetchone()
-
-        days_held = (datetime.now() - sd).days
-
-        # 动态 168h 滚动收益计算
-        d_roll = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-        p_roll = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d_roll)
-        ).fetchone()
-        
-        rolling_7d_ret = None
-        if p_roll and pnow:
-            rolling_7d_ret = (pnow[0] - p_roll[0]) / p_roll[0] * 100
-        else:
-            # fallback 到 entry (信号发出尚不足 7d)
-            if entry > 0 and pnow:
-                rolling_7d_ret = (pnow[0] - entry) / entry * 100
-
-        # Peak Return (7 天窗口内最高价格触及率)
-        peak_return = None
-        p_peaks = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND scan_time<=? AND price_usd>0",
-            (addr, sig_date, d7)
-        ).fetchall()
-        if p_peaks and entry > 0:
-            max_p = max(p[0] for p in p_peaks)
-            peak_return = (max_p - entry) / entry * 100
-        elif entry > 0 and pnow:
-            peak_return = max(0.0, (pnow[0] - entry) / entry * 100)
+        resolved = resolve_signal_backtest_prices(
+            src, sumdb, addr, sym, sd, gecko_min_time=gecko_min_time, now_dt=now_dt
+        )
+        if resolved["entry"] is None:
+            truncated_no_entry += 1
+            continue
 
         r = {
             "symbol": sym, "signal": t["signal_level"],
-            "date": sig_date[:10], "entry": entry,
-            "ret_1d": ((p1[0] - entry) / entry * 100) if p1 else None,
-            "ret_3d": ((p3[0] - entry) / entry * 100) if p3 else None,
-            "ret_7d": ((p7[0] - entry) / entry * 100) if p7 else None,
-            "ret_14d": ((p14[0] - entry) / entry * 100) if p14 else None,
-            "ret_now": ((pnow[0] - entry) / entry * 100) if pnow else None,
-            "price_now": pnow[0] if pnow else 0,
-            "days_held": days_held,
+            "date": sig_date[:10], "entry": resolved["entry"],
+            "entry_source": resolved["entry_source"],
+            "ret_1d": resolved["ret_1d"],
+            "ret_3d": resolved["ret_3d"],
+            "ret_7d": resolved["ret_7d"],
+            "ret_14d": resolved["ret_14d"],
+            "ret_now": resolved["ret_now"],
+            "price_now": resolved["pnow"],
+            "days_held": resolved["days_held"],
             "addr": addr,
-            "mdd": mdd,
-            "rolling_7d_ret": rolling_7d_ret,
-            "peak_return": peak_return,
+            "mdd": resolved["mdd"],
+            "rolling_7d_ret": resolved["rolling_7d_ret"],
+            "peak_return": resolved["peak_return"],
         }
         results.append(r)
 
@@ -259,8 +170,14 @@ def backtest_watchlist(src, sumdb):
             r["alpha_ret"] = None
 
     # 汇总
+    exact_cnt = sum(1 for r in results if r.get("entry_source") == "gecko_exact")
+    arch_cnt = sum(1 for r in results if r.get("entry_source") == "token_history_archived")
+    gecko_min_day = gecko_min_time[:10] if gecko_min_time else "N/A"
     lines = ["## 📊 信号回测（首次信号时间 × 收益验证）", ""]
-    lines.append(f"> 时间基准: meta_snapshots/unified_results 首次信号时间 | 过滤当天信号 {skipped_today} 个")
+    lines.append(
+        f"> 时间基准: meta_snapshots/unified_results 首次信号时间 | 行情窗口起点: {gecko_min_day} | "
+        f"精确热窗={exact_cnt}, 历史固化还原={arch_cnt}, 缺早期行情截断跳过={truncated_no_entry}, 过滤当天={skipped_today}"
+    )
     lines.append("")
 
     # 按信号分组统计
@@ -268,11 +185,11 @@ def backtest_watchlist(src, sumdb):
     def _avg(lst): return f"{sum(lst)/len(lst):+.1f}%" if lst else "—"
     def _med(lst): return f"{statistics.median(lst):+.1f}%" if lst else "—"
 
-    # 全量 precision 统计
+    # 全量 precision 统计（已排除假 +0.0% 跨月碰撞与无入场基准截断标的）
     all_acc_rnow = [r["ret_now"] for r in results if r["ret_now"] is not None]
     precision = f"{sum(1 for x in all_acc_rnow if x > 0) / len(all_acc_rnow) * 100:.0f}%" if all_acc_rnow else "—"
-    lines += ["### 汇总", "",
-              f"> 信号 Precision（全信号口径: 盈利/总DIAMOND+RED+YELLOW）: **{precision}** ({sum(1 for x in all_acc_rnow if x > 0)}/{len(all_acc_rnow)})",
+    lines += ["### 汇总（全有效样本：严格时序窗口 + 历史固化基线）", "",
+              f"> 信号 Precision（全有效样本: 盈利/总有效DIAMOND+RED+YELLOW）: **{precision}** ({sum(1 for x in all_acc_rnow if x > 0)}/{len(all_acc_rnow)})",
               "",
               "| 信号 | 样本 | 1d胜率 | 3d胜率 | 7d胜率 | 至今胜率 | 至今均收 | 至今中位 | MDD中位 |",
               "|------|------|--------|--------|--------|---------|---------|---------|---------|"]
@@ -286,6 +203,24 @@ def backtest_watchlist(src, sumdb):
         rnow = [r["ret_now"] for r in grp if r["ret_now"] is not None]
         mdds = [r["mdd"] for r in grp if r["mdd"] is not None]
         lines.append(f"| {sig} | {len(grp)} | {_wr(r1)} | {_wr(r3)} | {_wr(r7)} | {_wr(rnow)} | {_avg(rnow)} | {_med(rnow)} | {_med(mdds)} |")
+
+    exact_results = [r for r in results if r.get("entry_source") == "gecko_exact"]
+    if exact_results:
+        ex_rnow = [r["ret_now"] for r in exact_results if r["ret_now"] is not None]
+        ex_prec = f"{sum(1 for x in ex_rnow if x > 0) / len(ex_rnow) * 100:.0f}%" if ex_rnow else "—"
+        lines += ["", f"### 近窗口完整样本汇总（{gecko_min_day} 起，免截断 Precision: **{ex_prec}** {sum(1 for x in ex_rnow if x > 0)}/{len(ex_rnow)}）", "",
+                  "| 信号 | 样本 | 1d胜率 | 3d胜率 | 7d胜率 | 至今胜率 | 至今均收 | 至今中位 | MDD中位 |",
+                  "|------|------|--------|--------|--------|---------|---------|---------|---------|"]
+        for sig in ["DIAMOND", "RED", "YELLOW"]:
+            grp = [r for r in exact_results if r["signal"] == sig]
+            if not grp:
+                continue
+            r1 = [r["ret_1d"] for r in grp if r["ret_1d"] is not None]
+            r3 = [r["ret_3d"] for r in grp if r["ret_3d"] is not None]
+            r7 = [r["ret_7d"] for r in grp if r["ret_7d"] is not None]
+            rnow = [r["ret_now"] for r in grp if r["ret_now"] is not None]
+            mdds = [r["mdd"] for r in grp if r["mdd"] is not None]
+            lines.append(f"| {sig} | {len(grp)} | {_wr(r1)} | {_wr(r3)} | {_wr(r7)} | {_wr(rnow)} | {_avg(rnow)} | {_med(rnow)} | {_med(mdds)} |")
 
     # 新增：滚动 168h 区间回测汇总渲染 (双轴重构)
     lines += ["", "### 动态滚动 168h 回测汇总", "",
@@ -1640,33 +1575,16 @@ def hop2_analysis(src, sumdb):
             ORDER BY scan_time LIMIT 1
         """, [addr]).fetchone()
         if first:
-            sig_date = first[0][:19]
+            sig_date = first[0][:19].replace("T", " ").split("+")[0]
             try:
-                from datetime import datetime as _dt2, timedelta as _td
+                from datetime import datetime as _dt2
                 sd = _dt2.strptime(sig_date, "%Y-%m-%d %H:%M:%S")
-                p0 = src.execute(
-                    "SELECT price_usd FROM gecko_market_data "
-                    "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-                    "ORDER BY scan_time LIMIT 1", (addr, sig_date)
-                ).fetchone()
-                if p0 and p0[0] > 0:
-                    entry = p0[0]
-                    d7 = (sd + _td(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-                    p7 = src.execute(
-                        "SELECT price_usd FROM gecko_market_data "
-                        "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-                        "ORDER BY scan_time LIMIT 1", (addr, d7)
-                    ).fetchone()
-                    if p7:
-                        ret_7d = (p7[0] - entry) / entry * 100
-                    d14 = (sd + _td(days=14)).strftime("%Y-%m-%d %H:%M:%S")
-                    p14 = src.execute(
-                        "SELECT price_usd FROM gecko_market_data "
-                        "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-                        "ORDER BY scan_time LIMIT 1", (addr, d14)
-                    ).fetchone()
-                    if p14:
-                        ret_14d = (p14[0] - entry) / entry * 100
+                gecko_min_t, _ = get_gecko_window_bounds(src)
+                h_res = resolve_signal_backtest_prices(
+                    src, sumdb, addr, sym, sd, gecko_min_time=gecko_min_t
+                )
+                ret_7d = h_res["ret_7d"]
+                ret_14d = h_res["ret_14d"]
             except Exception:
                 pass
 

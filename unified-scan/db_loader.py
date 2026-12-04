@@ -248,6 +248,9 @@ def load_latest_scores(
     conn: sqlite3.Connection, chain: str, addr: str
 ) -> Optional[dict]:
     try:
+        has_rows = conn.execute("SELECT EXISTS(SELECT 1 FROM src_db.token_scores LIMIT 1)").fetchone()[0]
+        if not has_rows:
+            return None
         row = conn.execute(
             "SELECT * FROM src_db.token_scores "
             "WHERE chain=? AND token_address=? ORDER BY scan_time DESC LIMIT 1",
