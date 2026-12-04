@@ -5,7 +5,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from collections import defaultdict
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_MV_DIR = os.path.dirname(os.path.abspath(__file__))
+_AS_DIR = os.path.dirname(_MV_DIR)
+for _p in (_MV_DIR, _AS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from futures_helper import get_full_futures_scan_time
 import market_context
 
 SRC_DB = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
@@ -166,12 +171,14 @@ def w5_divergence(sumdb, srcdb, start, end):
     lines = ["## ⚔️ W5: 合约-现货分歧\n"]
     meta_rows = sumdb.execute("SELECT DISTINCT token_symbol, meta_verdict FROM meta_snapshots WHERE scan_time BETWEEN ? AND ?", (start, end)).fetchall()
     meta_map = {r["token_symbol"]: r["meta_verdict"] for r in meta_rows}
+    latest_ft = get_full_futures_scan_time(srcdb, "futures_snapshots", order="DESC")
+    earliest_ft = get_full_futures_scan_time(srcdb, "futures_snapshots", order="ASC")
     futures = srcdb.execute("""SELECT f1.symbol, f1.oi_value_usd as oi_now, f1.funding_rate, f1.long_short_ratio,
         f2.oi_value_usd as oi_old
         FROM futures_snapshots f1
-        LEFT JOIN futures_snapshots f2 ON f1.symbol=f2.symbol AND f2.scan_time=(SELECT MIN(scan_time) FROM futures_snapshots)
-        WHERE f1.scan_time=(SELECT MAX(scan_time) FROM futures_snapshots)
-        AND f1.oi_value_usd > 500000""").fetchall()
+        LEFT JOIN futures_snapshots f2 ON f1.symbol=f2.symbol AND f2.scan_time=?
+        WHERE f1.scan_time=?
+        AND f1.oi_value_usd > 500000""", (earliest_ft or "", latest_ft)).fetchall() if latest_ft else []
     if not futures:
         lines.append("> 合约数据不足\n")
         return "\n".join(lines)

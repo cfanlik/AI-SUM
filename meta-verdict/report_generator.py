@@ -764,8 +764,10 @@ def generate_report(
             freshness_alert = "✅ 实时数据"
             try:
                 import sqlite3 as _sql
-                _c = _sql.connect('/opt/select-coin/data/select.db')
-                _max_t = _c.execute("SELECT MAX(scan_time) FROM futures_snapshots").fetchone()[0]
+                from futures_helper import get_full_futures_scan_time
+                _src_p = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
+                _c = _sql.connect(f"file:{_src_p}?mode=ro", uri=True, timeout=10.0)
+                _max_t = get_full_futures_scan_time(_c, "futures_snapshots")
                 _c.close()
                 if _max_t:
                     latest_time_str = _max_t

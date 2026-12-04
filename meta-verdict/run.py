@@ -32,7 +32,7 @@ if str(_root_dir) not in sys.path:
     sys.path.insert(0, str(_root_dir))
 
 import config
-from collector import get_connection, ensure_tables, collect_all_tokens, save_meta_result, ensure_hop2_tracking_table, collect_hop2_tracking, update_hop2_screen7_metrics
+from collector import get_connection, ensure_tables, collect_all_tokens, save_meta_result, ensure_hop2_tracking_table, ensure_token_lifecycle_table, collect_hop2_tracking, update_hop2_screen7_metrics
 from arbitrator import run_arbitration, arbitrate
 from trend_analyzer import analyze_trend
 from report_generator import generate_report
@@ -300,20 +300,7 @@ def _check_engine_health(conn) -> list[dict]:
 
 def _update_lifecycle(conn, results, scan_time: str):
     """更新代币生命周期状态机"""
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS token_lifecycle (
-            chain          TEXT NOT NULL,
-            token_address  TEXT NOT NULL,
-            token_symbol   TEXT,
-            current_stage  TEXT DEFAULT 'NEUTRAL',
-            prev_stage     TEXT DEFAULT '',
-            stage_since    TEXT,
-            last_updated   TEXT,
-            meta_score     REAL DEFAULT 0,
-            transition     TEXT DEFAULT '',
-            PRIMARY KEY (chain, token_address)
-        )
-    """)
+    ensure_token_lifecycle_table(conn, commit=False)
 
     for r in results:
         existing = conn.execute(

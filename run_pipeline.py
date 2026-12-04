@@ -26,8 +26,10 @@ import argparse
 # 容错步骤集合：即使外部网络偶发抖动失败，也不阻塞主报告流水线
 OPTIONAL_STEPS = {"futures-collect"}
 
+_BINANCE_FUTURES_SCRIPT = os.environ.get("BINANCE_FUTURES_SCRIPT", "/opt/select-coin/futures/binance_futures.py")
+
 STEPS = [
-    ("futures-collect", ["python3", "/opt/select-coin/futures/binance_futures.py"]),
+    ("futures-collect", [sys.executable, _BINANCE_FUTURES_SCRIPT]),
     ("master-scan", ["python3", "master-scan/run.py"]),
     ("opus-scan", ["python3", "opus-scan/run.py", "--offline"]),
     ("unified-scan", ["python3", "unified-scan/run.py", "--offline"]),
@@ -171,27 +173,30 @@ def run_pipeline(force: bool = False, source: str = "auto"):
 
                 step_start = time.time()
                 try:
+                    step_timeout = 900 if name == "futures-collect" else None
                     res = subprocess.run(
                         cmd,
                         cwd=root_dir,
                         stdout=log_file,
                         stderr=log_file,
+                        timeout=step_timeout,
                         check=True
                     )
                     elapsed = time.time() - step_start
                     print(f"成功 ({elapsed:.1f}s)")
                     log_file.write(f"[{name}] SUCCESS. Elapsed: {elapsed:.1f}s\n")
-                except subprocess.CalledProcessError as e:
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                    rc = getattr(e, "returncode", -1)
                     elapsed = time.time() - step_start
                     if name in OPTIONAL_STEPS:
                         print(f"⚠️ 可选步骤警告 ({elapsed:.1f}s) - 外部接口波动，降级放行")
-                        log_file.write(f"[{name}] WARNING (Optional step). Exit code: {e.returncode}. Elapsed: {elapsed:.1f}s\n")
+                        log_file.write(f"[{name}] WARNING (Optional step). Exit code: {rc}. Elapsed: {elapsed:.1f}s\n")
                     else:
                         print(f"失败! ({elapsed:.1f}s)")
-                        log_file.write(f"[{name}] FAILED. Exit code: {e.returncode}. Elapsed: {elapsed:.1f}s\n")
-                        print(f"❌ 流水线在步骤 [{name}] 中断。退出码: {e.returncode}。请检查 {pipeline_log} 日志。")
+                        log_file.write(f"[{name}] FAILED. Exit code: {rc}. Elapsed: {elapsed:.1f}s\n")
+                        print(f"❌ 流水线在步骤 [{name}] 中断。退出码: {rc}。请检查 {pipeline_log} 日志。")
                         record_processed_batch(root_dir, current_batch, current_snap_time, status=f"failed_at_{name}")
-                        sys.exit(e.returncode)
+                        sys.exit(rc if isinstance(rc, int) and rc != 0 else 1)
                 except Exception as e:
                     elapsed = time.time() - step_start
                     print(f"异常! ({elapsed:.1f}s)")

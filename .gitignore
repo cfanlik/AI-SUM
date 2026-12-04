@@ -40,3 +40,6 @@ leak-check-analysis/
 
 # 日志
 *.log
+
+# 流水线状态记录
+log/last_processed_batch.json

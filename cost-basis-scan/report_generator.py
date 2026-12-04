@@ -334,16 +334,34 @@ def _fetch_global_real_accumulation_top10() -> list[dict]:
 
 def _fetch_all_lock_stats() -> list[dict]:
     import sqlite3
-    db_path = "/opt/select-coin/data/select.db"
+    db_path = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
     if not os.path.exists(db_path):
         return []
     try:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=15.0)
         cursor = conn.cursor()
-        
-        # 1. Fetch active tokens
-        cursor.execute("SELECT DISTINCT chain, token_address FROM token_scores;")
-        candidates = cursor.fetchall()
+
+        # 1. Fetch active tokens (兼容空表或缺失 token_scores，回退到 token_names 活跃 BM 代币)
+        candidates = []
+        try:
+            cursor.execute("SELECT DISTINCT chain, token_address FROM token_scores;")
+            candidates = cursor.fetchall()
+        except sqlite3.Error:
+            candidates = []
+
+        if not candidates:
+            try:
+                cursor.execute(
+                    "SELECT DISTINCT chain, token_address FROM token_names "
+                    "WHERE bm_last_snapshot IS NOT NULL AND TRIM(bm_last_snapshot) != '';"
+                )
+                candidates = cursor.fetchall()
+            except sqlite3.Error:
+                candidates = []
+
+        if not candidates:
+            conn.close()
+            return []
         
         # 2. Fetch symbol mapping
         cursor.execute("SELECT chain, token_address, symbol FROM token_names;")

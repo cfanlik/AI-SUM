@@ -12,6 +12,10 @@ import sqlite3
 import logging
 import math
 from datetime import datetime
+_AS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _AS_ROOT not in sys.path:
+    sys.path.insert(0, _AS_ROOT)
+from futures_helper import get_full_futures_scan_time
 
 logger = logging.getLogger("leverage_crash_radar")
 
@@ -180,34 +184,38 @@ def run_leverage_crash_scan(sum_db_path: str = None, src_db_path: str = None) ->
     conn = get_db_connections(sum_db_path, src_db_path)
     
     try:
-        cur = conn.execute("""
-            SELECT 
-                f.symbol,
-                f.token_address,
-                f.oi_value_usd as total_oi_usd,
-                COALESCE(NULLIF(a.market_cap_usd, 0), tn.market_cap_usd, 0.0) as market_cap_usd,
-                f.oi_change_24h,
-                f.oi_change_1h,
-                f.funding_rate,
-                f.long_short_ratio,
-                f.mark_price,
-                f.scan_time
-            FROM src_db.futures_snapshots f
-            LEFT JOIN (
-                SELECT symbol, market_cap_usd 
-                FROM alpha_oi_daily_tracking 
-                GROUP BY symbol 
-                HAVING id = MAX(id)
-            ) a ON f.symbol = a.symbol
-            LEFT JOIN (
-                SELECT UPPER(symbol) as usym, MAX(market_cap_usd) as market_cap_usd
-                FROM src_db.token_names
-                WHERE market_cap_usd > 0
-                GROUP BY UPPER(symbol)
-            ) tn ON tn.usym = REPLACE(UPPER(f.symbol), 'USDT', '')
-            WHERE f.scan_time = (SELECT MAX(scan_time) FROM src_db.futures_snapshots)
-        """)
-        rows = cur.fetchall()
+        latest_ft_time = get_full_futures_scan_time(conn, "src_db.futures_snapshots")
+        if latest_ft_time:
+            cur = conn.execute("""
+                SELECT 
+                    f.symbol,
+                    f.token_address,
+                    f.oi_value_usd as total_oi_usd,
+                    COALESCE(NULLIF(a.market_cap_usd, 0), tn.market_cap_usd, 0.0) as market_cap_usd,
+                    f.oi_change_24h,
+                    f.oi_change_1h,
+                    f.funding_rate,
+                    f.long_short_ratio,
+                    f.mark_price,
+                    f.scan_time
+                FROM src_db.futures_snapshots f
+                LEFT JOIN (
+                    SELECT symbol, market_cap_usd 
+                    FROM alpha_oi_daily_tracking 
+                    GROUP BY symbol 
+                    HAVING id = MAX(id)
+                ) a ON f.symbol = a.symbol
+                LEFT JOIN (
+                    SELECT UPPER(symbol) as usym, MAX(market_cap_usd) as market_cap_usd
+                    FROM src_db.token_names
+                    WHERE market_cap_usd > 0
+                    GROUP BY UPPER(symbol)
+                ) tn ON tn.usym = REPLACE(UPPER(f.symbol), 'USDT', '')
+                WHERE f.scan_time = ?
+            """, (latest_ft_time,))
+            rows = cur.fetchall()
+        else:
+            rows = []
     except Exception as e:
         logger.error(f"查询 futures_snapshots 失败: {e}")
         rows = []

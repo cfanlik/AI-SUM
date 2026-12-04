@@ -16,6 +16,10 @@ import sys
 import sqlite3
 import logging
 from datetime import datetime
+_AS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _AS_ROOT not in sys.path:
+    sys.path.insert(0, _AS_ROOT)
+from futures_helper import get_full_futures_scan_time
 
 logger = logging.getLogger("alpha_filter")
 
@@ -161,14 +165,18 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
             FROM src_db.multi_cex_futures_snapshots
             WHERE scan_time = (SELECT MAX(scan_time) FROM src_db.multi_cex_futures_snapshots)
         """
+        futures_rows = conn.execute(ft_query).fetchall()
     else:
-        ft_query = """
-            SELECT symbol, token_address, oi_value_usd as oi_usd, oi_change_24h, 0.0 as oi_change_48h, mark_price, 'BINANCE' as primary_exchange
-            FROM src_db.futures_snapshots
-            WHERE scan_time = (SELECT MAX(scan_time) FROM src_db.futures_snapshots)
-        """
-    
-    futures_rows = conn.execute(ft_query).fetchall()
+        latest_ft_time = get_full_futures_scan_time(conn, "src_db.futures_snapshots")
+        if latest_ft_time:
+            ft_query = """
+                SELECT symbol, token_address, oi_value_usd as oi_usd, oi_change_24h, 0.0 as oi_change_48h, mark_price, 'BINANCE' as primary_exchange
+                FROM src_db.futures_snapshots
+                WHERE scan_time = ?
+            """
+            futures_rows = conn.execute(ft_query, (latest_ft_time,)).fetchall()
+        else:
+            futures_rows = []
 
     # 2. 预加载 alpha_tokens_daily 映射，杜绝循环内重复探测表与全表检索
     has_alpha = bool(conn.execute("SELECT name FROM src_db.sqlite_master WHERE type='table' AND name='alpha_tokens_daily'").fetchone())

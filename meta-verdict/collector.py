@@ -141,6 +141,8 @@ def ensure_tables(conn: sqlite3.Connection):
         );
         CREATE INDEX IF NOT EXISTS idx_whale_token ON whale_snapshots(chain, token_address, scan_time);
     """)
+    ensure_token_lifecycle_table(conn, commit=False)
+    ensure_hop2_tracking_table(conn, commit=False)
     conn.commit()
 
 
@@ -489,6 +491,31 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
 
 
 
+def ensure_token_lifecycle_table(conn: sqlite3.Connection, commit: bool = True):
+    """确保 token_lifecycle 表及索引 idx_lifecycle_sym_id 存在。"""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS token_lifecycle (
+            chain          TEXT NOT NULL,
+            token_address  TEXT NOT NULL,
+            token_symbol   TEXT,
+            current_stage  TEXT DEFAULT 'NEUTRAL',
+            prev_stage     TEXT DEFAULT '',
+            stage_since    TEXT,
+            last_updated   TEXT,
+            meta_score     REAL DEFAULT 0,
+            transition     TEXT DEFAULT '',
+            PRIMARY KEY (chain, token_address)
+        )
+    """)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(token_lifecycle)").fetchall()}
+    sort_col = "id DESC" if "id" in cols else "last_updated DESC"
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_lifecycle_sym_id ON token_lifecycle(token_symbol COLLATE NOCASE, {sort_col})"
+    )
+    if commit:
+        conn.commit()
+
+
 def _sync_token_lifecycle_atomic(conn: sqlite3.Connection, r: dict):
     """单源物化生命周期写穿引擎：严格随 meta_snapshots 落库原子推进状态转移"""
     chain = r.get("chain", "bsc")
@@ -667,8 +694,8 @@ def save_meta_result(conn: sqlite3.Connection, result: dict):
 
 # ── hop2 跟踪采集 ──
 
-def ensure_hop2_tracking_table(conn: sqlite3.Connection):
-    """确保 hop2_tracking 表存在并幂等扩展第七屏真金巨鲸与接力持久化列"""
+def ensure_hop2_tracking_table(conn: sqlite3.Connection, commit: bool = True):
+    """确保 hop2_tracking 表存在、补齐索引 idx_hop2_sym_scan 并幂等扩展第七屏真金巨鲸与接力持久化列"""
     conn.execute("""CREATE TABLE IF NOT EXISTS hop2_tracking (
         id                  INTEGER PRIMARY KEY AUTOINCREMENT,
         scan_time           TEXT NOT NULL,
@@ -706,7 +733,11 @@ def ensure_hop2_tracking_table(conn: sqlite3.Connection):
             conn.execute(f"ALTER TABLE hop2_tracking ADD COLUMN {col} {typedef}")
         except Exception:
             pass
-    conn.commit()
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_hop2_sym_scan ON hop2_tracking(token_symbol COLLATE NOCASE, scan_time DESC)"
+    )
+    if commit:
+        conn.commit()
 
 
 def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_to_track: list = None):

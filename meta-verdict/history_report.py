@@ -2035,12 +2035,16 @@ def main():
 
 # ── 模块 8: 合约信号总览 (v6 新增) ──
 def futures_analysis(src, sumdb):
-    """从 futures_snapshots 读取最新合约 data, 与 meta 交叉分析"""
+    """从 futures_snapshots 读取最新完整合约批次 data, 与 meta 交叉分析"""
     try:
-        ft_rows = src.execute("""
-            SELECT * FROM futures_snapshots
-            WHERE scan_time = (SELECT MAX(scan_time) FROM futures_snapshots)
-        """).fetchall()
+        from futures_helper import get_full_futures_scan_time
+        latest_ft = get_full_futures_scan_time(src, "futures_snapshots")
+        if not latest_ft:
+            return None
+        ft_rows = src.execute(
+            "SELECT * FROM futures_snapshots WHERE scan_time = ?",
+            (latest_ft,),
+        ).fetchall()
     except Exception:
         return None
 

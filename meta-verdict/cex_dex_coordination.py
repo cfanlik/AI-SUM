@@ -12,6 +12,10 @@ import sys
 import sqlite3
 import argparse
 from datetime import datetime, timezone
+_AS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _AS_ROOT not in sys.path:
+    sys.path.insert(0, _AS_ROOT)
+from futures_helper import get_full_futures_scan_time
 
 # ── 路径与配置 ──
 _ENV_PATH = "/opt/AI-SUM/.env"
@@ -115,13 +119,10 @@ def check_coordination(conn: sqlite3.Connection, chain: str, token_address: str)
 
 def scan_all_coordination(conn: sqlite3.Connection) -> list[dict]:
     """遍历符合 CEX 合约异动条件的代币进行 CEX-DEX 协同共振检测（漏斗级超高效率优化版）"""
-    # 1. 找出最新一期 futures_snapshots 扫描时间
-    latest_scan_time_row = conn.execute("""
-        SELECT MAX(scan_time) FROM src_db.futures_snapshots
-    """).fetchone()
-    if not latest_scan_time_row or not latest_scan_time_row[0]:
+    # 1. 找出最新一期完整 futures_snapshots 扫描时间 (过滤单币残缺批)
+    latest_scan_time = get_full_futures_scan_time(conn, "src_db.futures_snapshots")
+    if not latest_scan_time:
         return []
-    latest_scan_time = latest_scan_time_row[0]
 
     # 2. 从符合 CEX 暴增阈值的代币列表中进行筛选
     # 限制 24h OI 变化 >= 30%，且 OI 总额 >= $50k，且只针对最新扫描数据
