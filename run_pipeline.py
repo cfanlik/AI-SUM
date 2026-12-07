@@ -134,6 +134,34 @@ def record_processed_batch(root_dir: str, batch_id: str, snap_time: str, status:
     except Exception as e:
         print(f"[STALE-GATE] 写入批次记录异常: {e}")
 
+
+def trigger_post_pipeline_hooks(batch_id: str, snap_time: str, total_elapsed: float, source: str):
+    """流水线全部成功后的非阻塞进度跟踪与跨节点同步钩子。"""
+    track_script = "/opt/scripts/track_pipeline_status.py"
+    if os.path.exists(track_script):
+        try:
+            subprocess.run(
+                [sys.executable, track_script, "--batch", str(batch_id), "--snapshot-time", str(snap_time),
+                 "--elapsed", f"{total_elapsed:.1f}", "--source", str(source)],
+                timeout=30,
+                check=False,
+            )
+        except Exception as e:
+            print(f"[POST-HOOK] 进度跟踪脚本异常 (非阻塞): {e}")
+
+    sync_script = "/opt/scripts/sync_to_vpsc.py"
+    if os.path.exists(sync_script):
+        try:
+            subprocess.Popen(
+                [sys.executable, sync_script, "--trigger", f"pipeline:{batch_id}"],
+                stdout=open("/opt/select-coin/logs/vpsc_sync.log", "a", encoding="utf-8"),
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            print("[POST-HOOK] 已异步触发 sync_to_vpsc.py")
+        except Exception as e:
+            print(f"[POST-HOOK] 异步同步触发异常 (非阻塞): {e}")
+
 def run_pipeline(force: bool = False, source: str = "auto"):
     root_dir = os.path.dirname(os.path.abspath(__file__))
     log_dir = os.path.join(root_dir, "log")
@@ -212,6 +240,7 @@ def run_pipeline(force: bool = False, source: str = "auto"):
 
             # 4. 记录本次成功处理的批次
             record_processed_batch(root_dir, current_batch, current_snap_time, status="success")
+            trigger_post_pipeline_hooks(current_batch, current_snap_time, total_elapsed, source)
 
     finally:
         # 释放排他文件锁
