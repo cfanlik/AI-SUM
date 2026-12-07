@@ -79,16 +79,28 @@ def check_stale_gate(root_dir: str, force: bool = False):
     # 2. 查最新 batch_id (利用主键倒序索引极速查询)
     latest_batch_id = ""
     latest_snap_time = ""
+    conn = None
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("PRAGMA query_only=ON")
         c = conn.cursor()
-        c.execute("SELECT batch_id, snapshot_time FROM bubblemap_holders ORDER BY id DESC LIMIT 1")
+        # 子查询先 O(1) 获取最大主键 id 再回表，免疫 sqlite_stat1 统计偏移导致退化扫索引
+        c.execute(
+            "SELECT batch_id, snapshot_time FROM bubblemap_holders "
+            "WHERE id = (SELECT MAX(id) FROM bubblemap_holders)"
+        )
         row = c.fetchone()
         conn.close()
+        conn = None
         if row and row[0]:
             latest_batch_id = row[0]
             latest_snap_time = row[1]
     except Exception as e:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         print(f"[STALE-GATE] ⚠️ 读取最新批次异常: {e}，放行流水线")
         return True, "query_error", ""
 

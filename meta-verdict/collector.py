@@ -278,14 +278,39 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
     try:
         src_db = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
         conn.execute(f"ATTACH '{src_db}' AS src")
+        # 仅在循环外查询 1 次 src 表结构，消除数百次重复 PRAGMA 开销
+        bh_cols_set = {
+            r[1] for r in conn.execute("PRAGMA src.table_info(bubblemap_holders)").fetchall()
+        }
+        infra_clauses = [
+            f"AND COALESCE({ic}, 0) = 0"
+            for ic in ("is_cex", "is_dex", "is_contract")
+            if ic in bh_cols_set
+        ]
+        infra_sql = ("\n                      " + "\n                      ".join(infra_clauses)) if infra_clauses else ""
+        has_gmgn_avg_price = "gmgn_avg_price" in bh_cols_set
+
         for k, t in tokens.items():
-            # 价格与市场深度补全
-            row_market = conn.execute("""
+            # 价格与市场深度补全（过滤假流动性巨池与零成交幽灵池）
+            mkt_rows = conn.execute("""
                 SELECT price_usd, reserve_usd, volume_24h, vl_ratio, market_cap_usd, fdv_usd 
                 FROM src.gecko_market_data 
-                WHERE chain=? AND token_address=? 
-                ORDER BY scan_time DESC LIMIT 1
-            """, (t.chain, t.token_address)).fetchone()
+                WHERE chain=? AND token_address=? AND price_usd > 0
+                ORDER BY scan_time DESC LIMIT 20
+            """, (t.chain, t.token_address)).fetchall()
+            row_market = None
+            if mkt_rows:
+                for mr in mkt_rows:
+                    r_usd = float(mr["reserve_usd"] or 0.0)
+                    v_24h = float(mr["volume_24h"] or 0.0)
+                    if r_usd > 5e7 and v_24h < max(5000.0, r_usd * 1e-4):
+                        continue
+                    if v_24h <= 0 and any(float(x["volume_24h"] or 0.0) > 0 for x in mkt_rows):
+                        continue
+                    row_market = mr
+                    break
+                if row_market is None:
+                    row_market = mkt_rows[0]
 
             if row_market:
                 if t.cb_gecko_price == 0 and row_market["price_usd"]:
@@ -299,15 +324,6 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
 
             # 新增: 1-7天新激活地址时态统计（与全仓统一：剔除 CEX / DEX池 / 合约基础设施地址）
             try:
-                bh_cols_set = {
-                    r[1] for r in conn.execute("PRAGMA src.table_info(bubblemap_holders)").fetchall()
-                }
-                infra_clauses = [
-                    f"AND COALESCE({ic}, 0) = 0"
-                    for ic in ("is_cex", "is_dex", "is_contract")
-                    if ic in bh_cols_set
-                ]
-                infra_sql = ("\n                      " + "\n                      ".join(infra_clauses)) if infra_clauses else ""
                 row_fresh = conn.execute(f"""
                     SELECT 
                         COUNT(CASE WHEN first_activity_date IS NOT NULL AND first_activity_date != '' 
@@ -362,6 +378,23 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                         WHERE chain = ? AND token_address = ? AND snapshot_time = ?
                           AND is_accumulating = 1
                     """, (t.chain, t.token_address, latest_snap_time)).fetchall()
+
+                    # 当 cost_basis_snapshots 停滞缺失时，用同源 bubblemap_holders.gmgn_avg_price 中位数回退填充 cb_vwap
+                    if has_gmgn_avg_price and t.cb_vwap <= 0:
+                        avg_rows = conn.execute("""
+                            SELECT gmgn_avg_price FROM src.bubblemap_holders
+                            WHERE chain = ? AND token_address = ? AND snapshot_time = ?
+                              AND gmgn_avg_price > 0
+                        """, (t.chain, t.token_address, latest_snap_time)).fetchall()
+                        if avg_rows:
+                            vals = sorted(float(ar[0]) for ar in avg_rows if ar[0] and ar[0] > 0)
+                            if vals:
+                                n_v = len(vals)
+                                t.cb_vwap = vals[n_v // 2] if (n_v % 2) else (vals[n_v // 2 - 1] + vals[n_v // 2]) / 2.0
+                                cur_p = t.cb_gecko_price or t.price_usd
+                                if cur_p > 0 and t.cb_vwap > 0 and t.cb_windfall_pct == 0:
+                                    t.cb_gecko_price = cur_p
+                                    t.cb_windfall_pct = round((cur_p - t.cb_vwap) / t.cb_vwap * 100.0, 2)
 
                     if curr_wallets_rows:
                         curr_hold = sum(float(r[1] or 0) for r in curr_wallets_rows)

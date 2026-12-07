@@ -613,13 +613,26 @@ def liquidity_health(src, sumdb):
         addr = sym_addr.get(sym, "")
         if not addr:
             continue
-        # 最新一条
-        latest = src.execute(
+        # 最新干净池行情（避开假流动性巨池与零成交幽灵池）
+        cands = src.execute(
             "SELECT volume_24h, reserve_usd, buy_tx_pct, buys_24h, sells_24h, "
             "buyers_24h, sellers_24h, market_cap_usd, price_change_24h "
-            "FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 1",
+            "FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 20",
             (addr,)
-        ).fetchone()
+        ).fetchall()
+        latest = None
+        if cands:
+            for cand in cands:
+                r_u = float(cand["reserve_usd"] or 0.0)
+                v_u = float(cand["volume_24h"] or 0.0)
+                if r_u > 5e7 and v_u < max(5000.0, r_u * 1e-4):
+                    continue
+                if v_u <= 0 and any(float(x["volume_24h"] or 0.0) > 0 for x in cands):
+                    continue
+                latest = cand
+                break
+            if latest is None:
+                latest = cands[0]
         if not latest:
             continue
         vol = latest["volume_24h"] or 0
@@ -1075,8 +1088,12 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
         g_rows = conn_sel.execute("SELECT LOWER(token_address) as addr, reserve_usd, volume_24h FROM gecko_market_data WHERE scan_time >= datetime('now', '-3 days') ORDER BY scan_time DESC").fetchall()
         for g in g_rows:
             a = g["addr"]
+            r_u = float(g["reserve_usd"] or 0)
+            v_u = float(g["volume_24h"] or 0)
+            if r_u > 5e7 and v_u < max(5000.0, r_u * 1e-4):
+                continue
             if a and a not in gecko_fallback_map:
-                gecko_fallback_map[a] = {"reserve_usd": float(g["reserve_usd"] or 0), "volume_24h": float(g["volume_24h"] or 0)}
+                gecko_fallback_map[a] = {"reserve_usd": r_u, "volume_24h": v_u}
         conn_sel.close()
     except Exception as e:
         pass
