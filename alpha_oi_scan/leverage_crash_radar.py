@@ -45,7 +45,8 @@ def classify_state_and_risk(
     price_change_24h: float = 0.0,
     bid_depth_2pct: float = 0.0
 ) -> dict:
-    oi_mcap_ratio = (total_oi_usd / market_cap_usd) if market_cap_usd > 0 else 0.0
+    # 仅在真实市值 >= $100K 时计算 OI/Mcap 杠杆倍率，防止脏市值/微市值引发 10^7x 溢出误报
+    oi_mcap_ratio = (total_oi_usd / market_cap_usd) if market_cap_usd >= 100_000.0 else 0.0
     fragility_ratio = (bid_depth_2pct / total_oi_usd) if (bid_depth_2pct > 0 and total_oi_usd > 0) else 0.0
     
     stage = "─ DORMANT"

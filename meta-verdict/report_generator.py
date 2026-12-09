@@ -836,7 +836,7 @@ def generate_report(
                 verdict_str = item["decision_verdict"]
                 strat_str = item["strategy"]
                 md_lines.append(f"| {sym_str} | {stage_str} | {oi_str} | {chg_str} | {fr_str} | {lsr_str} | {verdict_str} | {strat_str} |")
-                md_lines.extend([
+            md_lines.extend([
                 "",
                 "### ⏳ 看板 D：连续 5 轮高杠杆多快照时序演进轨迹与波动度 (Window = 5 Snapshots)",
                 "| 代币 (Symbol) | 5 轮持仓演化轨迹 (OI Trajectory) | 初值 → 现值 | 拟合增量 (Δ OI) | 波动度 (σ) | 动态时序演化定性 |",

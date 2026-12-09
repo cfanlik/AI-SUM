@@ -65,7 +65,8 @@ def evaluate_alpha_token(
     oi_threshold: float = 0.25,
     oi_chg_threshold: float = 0.20,
     top20_threshold: float = 0.90,
-    gain_threshold: float = 5.0
+    gain_threshold: float = 5.0,
+    oi_chg_min: float = -0.10,
 ) -> dict:
     """
     对单个代币执行 6 重门槛量化评估
@@ -103,7 +104,7 @@ def evaluate_alpha_token(
         if oi_chg24 > 0.30:
             risk_flags.append("持仓暴增加速")
         strat = "多空博弈白热化，仅限短线带损，严禁高位重仓"
-    elif has_mcap and oi_ratio <= oi_threshold and oi_chg24 < oi_chg_threshold and is_oi_5m and is_bsc:
+    elif has_mcap and oi_ratio <= oi_threshold and (oi_chg_min <= oi_chg24 < oi_chg_threshold) and is_oi_5m and is_bsc:
         if top20 >= top20_threshold and gain_90d <= gain_threshold:
             stage = "🚀 L1-Alpha-OI"
             verdict = "黄金潜伏建仓期"
@@ -125,6 +126,8 @@ def evaluate_alpha_token(
             risk_flags.append(f"合约持仓不足5M(${oi_usd/1e6:.1f}M)")
         if not is_bsc:
             risk_flags.append(f"非BSC链({chain})")
+        if oi_chg24 < oi_chg_min:
+            risk_flags.append(f"合约持仓大幅流失({oi_chg24*100:.1f}% < {oi_chg_min*100:.0f}%)")
         strat = "常态跟踪，暂不入选"
 
     return {
@@ -160,10 +163,15 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
     use_multi = conn.execute("SELECT name FROM src_db.sqlite_master WHERE type='table' AND name='multi_cex_futures_snapshots'").fetchone()
     
     if use_multi:
-        ft_query = """
+        mc_cols = {r[1] for r in conn.execute("PRAGMA src_db.table_info(multi_cex_futures_snapshots)").fetchall()}
+        where_full = "WHERE COALESCE(is_partial, 0) = 0" if "is_partial" in mc_cols else ""
+        ft_query = f"""
             SELECT symbol, token_address, total_oi_usd as oi_usd, oi_change_24h, oi_change_48h, mark_price, primary_exchange
             FROM src_db.multi_cex_futures_snapshots
-            WHERE scan_time = (SELECT MAX(scan_time) FROM src_db.multi_cex_futures_snapshots)
+            WHERE scan_time = COALESCE(
+                (SELECT MAX(scan_time) FROM src_db.multi_cex_futures_snapshots {where_full}),
+                (SELECT MAX(scan_time) FROM src_db.multi_cex_futures_snapshots)
+            )
         """
         futures_rows = conn.execute(ft_query).fetchall()
     else:
