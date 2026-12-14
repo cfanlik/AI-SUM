@@ -19,6 +19,8 @@ from datetime import datetime
 _AS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _AS_ROOT not in sys.path:
     sys.path.insert(0, _AS_ROOT)
+from bj_time import ensure_beijing_tz as _ensure_bj_tz
+_ensure_bj_tz()
 from futures_helper import get_full_futures_scan_time
 
 logger = logging.getLogger("alpha_filter")

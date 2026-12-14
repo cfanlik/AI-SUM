@@ -158,7 +158,6 @@ def backtest_watchlist(src, sumdb):
     market_beta = 0.0
     if rollings:
         try:
-            import statistics
             market_beta = statistics.median(rollings)
         except Exception:
             pass

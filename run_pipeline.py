@@ -24,7 +24,7 @@ import sqlite3
 import argparse
 
 # 容错步骤集合：即使外部网络偶发抖动失败，也不阻塞主报告流水线
-OPTIONAL_STEPS = {"futures-collect"}
+OPTIONAL_STEPS = {"futures-collect", "alpha-oi-scan"}
 
 _BINANCE_FUTURES_SCRIPT = os.environ.get("BINANCE_FUTURES_SCRIPT", "/opt/select-coin/futures/binance_futures.py")
 
@@ -38,10 +38,12 @@ STEPS = [
     ("meta-verdict", ["python3", "meta-verdict/run.py"]),
     ("history-report", ["python3", "meta-verdict/history_report.py"]),
     ("materialize-surge", ["python3", "meta-verdict/materialize_surge.py"]),
-    ("anomaly-surge-report", ["python3", "meta-verdict/anomaly_surge_report.py"])
+    ("anomaly-surge-report", ["python3", "meta-verdict/anomaly_surge_report.py"]),
+    ("alpha-oi-scan", ["python3", "alpha_oi_scan/alpha_filter.py"]),
 ]
 
 LOCK_FILE = "/tmp/ai_sum_pipeline.lock"
+FAST_DERIV_LOCK = "/tmp/ai_sum_fast_deriv.lock"
 
 def acquire_lock():
     """获取进程级排他文件锁，非阻塞模式。"""
@@ -262,10 +264,50 @@ def run_pipeline(force: bool = False, source: str = "auto"):
         except Exception:
             pass
 
+def run_fast_deriv(root_dir: str, source: str = "fast-deriv") -> int:
+    """2h 衍生品快扫轻量路径：仅刷新第11屏 alpha_oi_daily_tracking，不影响全量 last_processed_batch.json。"""
+    lock_fd = None
+    try:
+        lock_fd = os.open(FAST_DERIV_LOCK, os.O_CREAT | os.O_RDWR)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        print(f"[FAST-DERIV] 已有快扫任务在运行中，跳过并发重入 (source={source})")
+        return 0
+
+    log_dir = os.path.join(root_dir, "log")
+    os.makedirs(log_dir, exist_ok=True)
+    t0 = time.time()
+    try:
+        env = os.environ.copy()
+        env["TZ"] = "Asia/Shanghai"
+        res = subprocess.run(
+            [sys.executable, "alpha_oi_scan/alpha_filter.py"],
+            cwd=root_dir,
+            env=env,
+            timeout=180,
+            check=True,
+        )
+        print(f"[FAST-DERIV] ✓ 2h 衍生品快扫完成 (elapsed={time.time() - t0:.1f}s, source={source})")
+        return int(res.returncode)
+    except Exception as e:
+        print(f"[FAST-DERIV] ❌ 2h 快扫失败 ({time.time() - t0:.1f}s): {e}")
+        return 1
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AI-SUM 串行流水线调度器")
     parser.add_argument("--force", action="store_true", help="强制执行流水线，忽略新鲜度门禁")
+    parser.add_argument("--fast-deriv", action="store_true", help="2h 衍生品快扫模式（仅刷新 alpha_oi_daily_tracking）")
     parser.add_argument("--source", type=str, default="auto", help="触发源标识 (如 select-coin-hook, cron, manual)")
     args = parser.parse_args()
 
+    if args.fast_deriv:
+        sys.exit(run_fast_deriv(_AS_ROOT, source=args.source))
     run_pipeline(force=args.force, source=args.source)
