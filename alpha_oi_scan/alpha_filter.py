@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import sys
 import sqlite3
+import time
 import logging
 from datetime import datetime
 _AS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,36 +32,73 @@ def get_db_connections(sum_db_path: str = None, src_db_path: str = None):
     if not src_db_path:
         src_db_path = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
     
-    conn = sqlite3.connect(sum_db_path)
+    conn = sqlite3.connect(sum_db_path, timeout=25.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=25000")
     conn.execute(f"ATTACH DATABASE '{src_db_path}' AS src_db")
     return conn
 
+
+def _run_write_tx_with_retry(conn: sqlite3.Connection, fn, max_retries: int = 1, retry_sleep_sec: float = 2.0) -> None:
+    """在总预算(<60s << 180s)内执行原子写事务；遇 busy/locked 显式回滚后有限重试 1 次，杜绝半截提交与重复插入。"""
+    attempts = 0
+    while True:
+        try:
+            fn()
+            conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and attempts < max_retries:
+                attempts += 1
+                logger.warning(
+                    "[alpha_filter] SQLite 写锁等待超时 (%s)，已原子回滚，%.1fs 后重试 (%d/%d)",
+                    exc, retry_sleep_sec, attempts, max_retries,
+                )
+                time.sleep(retry_sleep_sec)
+                continue
+            raise
+
 def ensure_alpha_tables(conn: sqlite3.Connection):
-    conn.execute("""CREATE TABLE IF NOT EXISTS alpha_oi_daily_tracking (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        scan_time TEXT NOT NULL,
-        snapshot_date TEXT NOT NULL,
-        symbol TEXT NOT NULL,
-        token_address TEXT,
-        chain TEXT DEFAULT 'BSC',
-        total_oi_usd REAL NOT NULL,
-        market_cap_usd REAL NOT NULL,
-        oi_mcap_ratio REAL NOT NULL,
-        oi_change_24h REAL NOT NULL,
-        oi_change_48h REAL DEFAULT 0.0,
-        top20_ratio REAL DEFAULT 0.0,
-        price_now REAL DEFAULT 0.0,
-        gain_90d_ratio REAL DEFAULT 1.0,
-        stage TEXT NOT NULL,
-        decision_verdict TEXT NOT NULL,
-        risk_flags TEXT,
-        primary_exchange TEXT DEFAULT 'BINANCE',
-        created_at TEXT NOT NULL
-    )""")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_aoi_date ON alpha_oi_daily_tracking(snapshot_date)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_aoi_sym ON alpha_oi_daily_tracking(symbol)")
-    conn.commit()
+    existing = {
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('alpha_oi_daily_tracking', 'idx_aoi_date', 'idx_aoi_sym')"
+        ).fetchall()
+    }
+    if len(existing) == 3:
+        return
+
+    def _ddl():
+        conn.execute("""CREATE TABLE IF NOT EXISTS alpha_oi_daily_tracking (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scan_time TEXT NOT NULL,
+            snapshot_date TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            token_address TEXT,
+            chain TEXT DEFAULT 'BSC',
+            total_oi_usd REAL NOT NULL,
+            market_cap_usd REAL NOT NULL,
+            oi_mcap_ratio REAL NOT NULL,
+            oi_change_24h REAL NOT NULL,
+            oi_change_48h REAL DEFAULT 0.0,
+            top20_ratio REAL DEFAULT 0.0,
+            price_now REAL DEFAULT 0.0,
+            gain_90d_ratio REAL DEFAULT 1.0,
+            stage TEXT NOT NULL,
+            decision_verdict TEXT NOT NULL,
+            risk_flags TEXT,
+            primary_exchange TEXT DEFAULT 'BINANCE',
+            created_at TEXT NOT NULL
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_aoi_date ON alpha_oi_daily_tracking(snapshot_date)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_aoi_sym ON alpha_oi_daily_tracking(symbol)")
+
+    _run_write_tx_with_retry(conn, _ddl)
 
 def evaluate_alpha_token(
     token_meta: dict,
@@ -312,15 +350,22 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
         ))
 
     if inserted:
-        conn.executemany("""
-            INSERT INTO alpha_oi_daily_tracking (
-                scan_time, snapshot_date, symbol, token_address, chain,
-                total_oi_usd, market_cap_usd, oi_mcap_ratio, oi_change_24h, oi_change_48h,
-                top20_ratio, price_now, gain_90d_ratio, stage, decision_verdict,
-                risk_flags, primary_exchange, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, inserted)
-        conn.commit()
+        def _do_insert():
+            conn.executemany("""
+                INSERT INTO alpha_oi_daily_tracking (
+                    scan_time, snapshot_date, symbol, token_address, chain,
+                    total_oi_usd, market_cap_usd, oi_mcap_ratio, oi_change_24h, oi_change_48h,
+                    top20_ratio, price_now, gain_90d_ratio, stage, decision_verdict,
+                    risk_flags, primary_exchange, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, inserted)
+
+        try:
+            _run_write_tx_with_retry(conn, _do_insert)
+        finally:
+            if close_conn:
+                conn.close()
+        return results
 
     if close_conn:
         conn.close()

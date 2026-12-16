@@ -76,5 +76,95 @@ class TestFastDeriv1214(unittest.TestCase):
             self.assertGreaterEqual(cnt, 1)
 
 
+    def test_lock_wait_release_succeeds_without_duplicate(self):
+        import threading
+        import time
+        from alpha_oi_scan.alpha_filter import _run_write_tx_with_retry, get_db_connections, ensure_alpha_tables
+
+        with tempfile.TemporaryDirectory() as td:
+            sum_db = os.path.join(td, "sum_lock.db")
+            src_db = os.path.join(td, "src_lock.db")
+            sqlite3.connect(src_db).close()
+            c_init = sqlite3.connect(sum_db)
+            c_init.execute("PRAGMA journal_mode=WAL")
+            ensure_alpha_tables(c_init)
+            c_init.close()
+
+            blocker = sqlite3.connect(sum_db, timeout=1.0, check_same_thread=False)
+            blocker.execute("BEGIN IMMEDIATE")
+            blocker.execute(
+                "INSERT INTO alpha_oi_daily_tracking (scan_time, snapshot_date, symbol, total_oi_usd, market_cap_usd, oi_mcap_ratio, oi_change_24h, stage, decision_verdict, created_at) "
+                "VALUES ('2026-12-16 12:00:00', '2026-12-16', 'LOCK0', 1.0, 10.0, 0.1, 0.0, 'S', 'V', '2026-12-16 12:00:00')"
+            )
+
+            def _release_later():
+                time.sleep(0.8)
+                blocker.commit()
+                blocker.close()
+
+            t = threading.Thread(target=_release_later)
+            t.start()
+
+            conn = get_db_connections(sum_db_path=sum_db, src_db_path=src_db)
+            try:
+                _run_write_tx_with_retry(
+                    conn,
+                    lambda: conn.execute(
+                        "INSERT INTO alpha_oi_daily_tracking (scan_time, snapshot_date, symbol, total_oi_usd, market_cap_usd, oi_mcap_ratio, oi_change_24h, stage, decision_verdict, created_at) "
+                        "VALUES ('2026-12-16 12:25:00', '2026-12-16', 'LOCK1', 2.0, 10.0, 0.2, 0.0, 'S', 'V', '2026-12-16 12:25:00')"
+                    ),
+                    max_retries=1,
+                    retry_sleep_sec=0.2,
+                )
+            finally:
+                conn.close()
+                t.join()
+
+            c_chk = sqlite3.connect(sum_db)
+            syms = [r[0] for r in c_chk.execute("SELECT symbol FROM alpha_oi_daily_tracking ORDER BY symbol").fetchall()]
+            c_chk.close()
+            self.assertEqual(syms, ["LOCK0", "LOCK1"])
+
+    def test_persistent_lock_rolls_back_cleanly(self):
+        from alpha_oi_scan.alpha_filter import _run_write_tx_with_retry, ensure_alpha_tables
+
+        with tempfile.TemporaryDirectory() as td:
+            sum_db = os.path.join(td, "sum_perm.db")
+            c_init = sqlite3.connect(sum_db)
+            c_init.execute("PRAGMA journal_mode=WAL")
+            ensure_alpha_tables(c_init)
+            c_init.close()
+
+            blocker = sqlite3.connect(sum_db, timeout=0.1)
+            blocker.execute("BEGIN IMMEDIATE")
+            blocker.execute(
+                "INSERT INTO alpha_oi_daily_tracking (scan_time, snapshot_date, symbol, total_oi_usd, market_cap_usd, oi_mcap_ratio, oi_change_24h, stage, decision_verdict, created_at) "
+                "VALUES ('2026-12-16 12:00:00', '2026-12-16', 'HOLD', 1.0, 10.0, 0.1, 0.0, 'S', 'V', '2026-12-16 12:00:00')"
+            )
+
+            writer = sqlite3.connect(sum_db, timeout=0.1)
+            writer.execute("PRAGMA busy_timeout=100")
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    _run_write_tx_with_retry(
+                        writer,
+                        lambda: writer.execute(
+                            "INSERT INTO alpha_oi_daily_tracking (scan_time, snapshot_date, symbol, total_oi_usd, market_cap_usd, oi_mcap_ratio, oi_change_24h, stage, decision_verdict, created_at) "
+                            "VALUES ('2026-12-16 12:25:00', '2026-12-16', 'FAIL', 2.0, 10.0, 0.2, 0.0, 'S', 'V', '2026-12-16 12:25:00')"
+                        ),
+                        max_retries=1,
+                        retry_sleep_sec=0.1,
+                    )
+                self.assertFalse(writer.in_transaction)
+            finally:
+                writer.close()
+                blocker.rollback()
+                blocker.close()
+
+            c_chk = sqlite3.connect(sum_db)
+            cnt = c_chk.execute("SELECT COUNT(*) FROM alpha_oi_daily_tracking").fetchone()[0]
+            c_chk.close()
+            self.assertEqual(cnt, 0)
+
 if __name__ == "__main__":
     unittest.main()
