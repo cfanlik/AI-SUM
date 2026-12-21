@@ -289,6 +289,7 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
         ]
         infra_sql = ("\n                      " + "\n                      ".join(infra_clauses)) if infra_clauses else ""
         has_gmgn_avg_price = "gmgn_avg_price" in bh_cols_set
+        s3_sql = " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'" if "gecko_gate_reason" in bh_cols_set else ""
 
         for k, t in tokens.items():
             # 价格与市场深度补全（过滤假流动性巨池与零成交幽灵池）
@@ -348,8 +349,8 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                     FROM src.bubblemap_holders
                     WHERE chain = ? AND token_address = ?
                       AND snapshot_time = (
-                          SELECT MAX(snapshot_time) FROM src.bubblemap_holders WHERE chain = ? AND token_address = ?
-                      ){infra_sql}
+                          SELECT MAX(snapshot_time) FROM src.bubblemap_holders WHERE chain = ? AND token_address = ?{s3_sql}
+                      ){infra_sql}{s3_sql}
                 """, (t.chain, t.token_address, t.chain, t.token_address)).fetchone()
                 if row_fresh:
                     t.fresh_1_7d_count = row_fresh["fresh_1_7d_count"] or 0
@@ -363,9 +364,9 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
 
             # 72h 同源固定队列吸筹持仓衰减率与最新吸筹数计算 (同源口径，与抽屉 100% 对齐，零动态拼接)
             try:
-                row_t_latest = conn.execute("""
+                row_t_latest = conn.execute(f"""
                     SELECT snapshot_time FROM src.bubblemap_holders
-                    WHERE chain = ? AND token_address = ?
+                    WHERE chain = ? AND token_address = ?{s3_sql}
                     ORDER BY snapshot_time DESC LIMIT 1
                 """, (t.chain, t.token_address)).fetchone()
 
@@ -373,18 +374,18 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                     latest_snap_time = row_t_latest[0]
 
                     # Step 1: 提取当前快照吸筹地址集合与持币 (固定 3 参数预编译查询)
-                    curr_wallets_rows = conn.execute("""
+                    curr_wallets_rows = conn.execute(f"""
                         SELECT wallet_address, hold_amount FROM src.bubblemap_holders
                         WHERE chain = ? AND token_address = ? AND snapshot_time = ?
-                          AND is_accumulating = 1
+                          AND is_accumulating = 1{s3_sql}
                     """, (t.chain, t.token_address, latest_snap_time)).fetchall()
 
                     # 当 cost_basis_snapshots 停滞缺失时，用同源 bubblemap_holders.gmgn_avg_price 中位数回退填充 cb_vwap
                     if has_gmgn_avg_price and t.cb_vwap <= 0:
-                        avg_rows = conn.execute("""
+                        avg_rows = conn.execute(f"""
                             SELECT gmgn_avg_price FROM src.bubblemap_holders
                             WHERE chain = ? AND token_address = ? AND snapshot_time = ?
-                              AND gmgn_avg_price > 0
+                              AND gmgn_avg_price > 0{s3_sql}
                         """, (t.chain, t.token_address, latest_snap_time)).fetchall()
                         if avg_rows:
                             vals = sorted(float(ar[0]) for ar in avg_rows if ar[0] and ar[0] > 0)
@@ -402,11 +403,11 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                         cohort_wallets = {r[0] for r in curr_wallets_rows}
 
                         # Step 2: 定位 72h 前快照时间
-                        row_t_72h = conn.execute("""
+                        row_t_72h = conn.execute(f"""
                             SELECT snapshot_time FROM src.bubblemap_holders
                             WHERE chain = ? AND token_address = ?
                               AND snapshot_time <= datetime('now', '-70 hours')
-                              AND snapshot_time >= datetime('now', '-120 hours')
+                              AND snapshot_time >= datetime('now', '-120 hours'){s3_sql}
                             ORDER BY snapshot_time DESC LIMIT 1
                         """, (t.chain, t.token_address)).fetchone()
 
@@ -414,9 +415,9 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                             snap_72h_time = row_t_72h[0]
 
                             # Step 3: 读取 72h 前快照全量 holder，利用 set 内存交集求和 (单次 < 0.3ms，零长 SQL)
-                            prev_rows = conn.execute("""
+                            prev_rows = conn.execute(f"""
                                 SELECT wallet_address, hold_amount FROM src.bubblemap_holders
-                                WHERE chain = ? AND token_address = ? AND snapshot_time = ?
+                                WHERE chain = ? AND token_address = ? AND snapshot_time = ?{s3_sql}
                             """, (t.chain, t.token_address, snap_72h_time)).fetchall()
 
                             prev_hold = sum(
@@ -433,12 +434,12 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
 
             # 时序与抗稀释特征计算
             try:
-                rows_snap = conn.execute("""
+                rows_snap = conn.execute(f"""
                     SELECT snapshot_time, wallet_address, is_accumulating, acc_score
                     FROM src.bubblemap_holders
-                    WHERE chain = ? AND token_address = ? AND snapshot_time IN (
+                    WHERE chain = ? AND token_address = ?{s3_sql} AND snapshot_time IN (
                         SELECT DISTINCT snapshot_time FROM src.bubblemap_holders
-                        WHERE chain = ? AND token_address = ?
+                        WHERE chain = ? AND token_address = ?{s3_sql}
                         ORDER BY snapshot_time DESC LIMIT 5
                     )
                 """, (t.chain, t.token_address, t.chain, t.token_address)).fetchall()
@@ -814,6 +815,7 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
     h2_infra_sql = "".join(
         f" AND COALESCE({ic}, 0) = 0" for ic in ("is_cex", "is_contract") if ic in bh_cols
     )
+    h2_s3_sql = " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'" if "gecko_gate_reason" in bh_cols else ""
 
     saved = 0
     for t in tokens:
@@ -843,7 +845,7 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
                              THEN 1 ELSE 0 END)                                           AS tier_80_count,
                     AVG(CASE WHEN is_accumulating = 1 THEN dex_ratio_hop2 END)            AS hop2_avg
                 FROM src.bubblemap_holders
-                WHERE chain = ? AND token_address = ? AND snapshot_time = ?{h2_infra_sql}
+                WHERE chain = ? AND token_address = ? AND snapshot_time = ?{h2_infra_sql}{h2_s3_sql}
             """, [chain, addr, target_snap]).fetchone()
         else:
             row = sum_conn.execute(f"""
@@ -868,8 +870,8 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
                 FROM src.bubblemap_holders
                 WHERE chain = ? AND token_address = ?
                   AND snapshot_time = (
-                      SELECT MAX(snapshot_time) FROM src.bubblemap_holders WHERE chain = ? AND token_address = ?
-                  ){h2_infra_sql}
+                      SELECT MAX(snapshot_time) FROM src.bubblemap_holders WHERE chain = ? AND token_address = ?{h2_s3_sql}
+                  ){h2_infra_sql}{h2_s3_sql}
             """, [chain, addr, chain, addr]).fetchone()
         
         if not row or (row["total_holders"] or 0) == 0:

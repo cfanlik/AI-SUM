@@ -115,12 +115,26 @@ def load_all_tokens(conn: sqlite3.Connection) -> list[dict]:
 # 快照时间列表
 # ════════════════════════════════════════════════════════════
 
+
+def _s3_valid_clause(conn: sqlite3.Connection, db_alias: str = "src_db") -> str:
+    """若 bubblemap_holders 含 gecko_gate_reason 列，统一排除 s3_blocked=1 毒化快照。"""
+    pragma = f"PRAGMA {db_alias}.table_info(bubblemap_holders)" if db_alias else "PRAGMA table_info(bubblemap_holders)"
+    try:
+        cols = {r[1] for r in conn.execute(pragma).fetchall()}
+    except Exception:
+        return ""
+    if "gecko_gate_reason" in cols:
+        return " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'"
+    return ""
+
+
 def load_snapshot_times(
     conn: sqlite3.Connection, chain: str, token_address: str
 ) -> list[str]:
+    s3_clause = _s3_valid_clause(conn, "src_db")
     rows = conn.execute(
-        "SELECT DISTINCT snapshot_time FROM src_db.bubblemap_holders "
-        "WHERE chain=? AND token_address=? ORDER BY snapshot_time ASC",
+        f"SELECT DISTINCT snapshot_time FROM src_db.bubblemap_holders "
+        f"WHERE chain=? AND token_address=?{s3_clause} ORDER BY snapshot_time ASC",
         (chain, token_address),
     ).fetchall()
     return [r[0] for r in rows]
@@ -134,8 +148,9 @@ def load_snapshot_holders(
     conn: sqlite3.Connection, chain: str, token_address: str,
     snapshot_time: str, limit: int = 300
 ) -> list[dict]:
+    s3_clause = _s3_valid_clause(conn, "src_db")
     rows = conn.execute(
-        """
+        f"""
         SELECT wallet_address, rank, hold_percentage,
                buy_amt_usd, sell_amt_usd, buy_cnt, sell_cnt,
                net_inflow, acc_score, is_accumulating,
@@ -145,7 +160,7 @@ def load_snapshot_holders(
                COALESCE(recent_48h_out, 0) AS recent_48h_out,
                COALESCE(surge_ratio, 0) AS surge_ratio
         FROM src_db.bubblemap_holders
-        WHERE chain=? AND token_address=? AND snapshot_time=?
+        WHERE chain=? AND token_address=? AND snapshot_time=?{s3_clause}
         ORDER BY hold_percentage DESC
         LIMIT ?
         """,
@@ -169,6 +184,7 @@ def load_roster_series(
     if not recent:
         return {}
 
+    s3_clause = _s3_valid_clause(conn, "src_db")
     placeholders = ",".join(["?" for _ in recent])
     rows = conn.execute(
         f"""
@@ -178,7 +194,7 @@ def load_roster_series(
                dex_ratio, dex_ratio_hop2, entity_id
         FROM src_db.bubblemap_holders
         WHERE chain=? AND token_address=?
-          AND snapshot_time IN ({placeholders})
+          AND snapshot_time IN ({placeholders}){s3_clause}
         ORDER BY snapshot_time ASC, rank ASC
         """,
         [chain, token_address] + list(recent),
@@ -199,17 +215,18 @@ def load_snapshot_stats_series(
     conn: sqlite3.Connection, chain: str, addr: str, limit: int = 20
 ) -> list[dict]:
     """滑动窗口限制至最近 20 期快照聚合"""
-    snaps = conn.execute("""
+    s3_clause = _s3_valid_clause(conn, "src_db")
+    snaps = conn.execute(f"""
         SELECT DISTINCT snapshot_time
         FROM src_db.bubblemap_holders
-        WHERE chain = ? AND token_address = ?
+        WHERE chain = ? AND token_address = ?{s3_clause}
         ORDER BY snapshot_time DESC
         LIMIT ?
     """, (chain, addr, limit)).fetchall()
     if not snaps:
         return []
     min_snap = snaps[-1][0]
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT snapshot_time,
             COUNT(*) AS total,
             SUM(CASE WHEN is_accumulating=1 THEN 1 ELSE 0 END) AS acc_cnt,
@@ -220,7 +237,7 @@ def load_snapshot_stats_series(
                 AND is_cex=0 AND is_contract=0 AND is_supernode=0
                 THEN 1 ELSE 0 END) AS hidden_whale
         FROM src_db.bubblemap_holders
-        WHERE chain = ? AND token_address = ? AND snapshot_time >= ?
+        WHERE chain = ? AND token_address = ? AND snapshot_time >= ?{s3_clause}
         GROUP BY snapshot_time
         ORDER BY snapshot_time ASC
     """, (chain, addr, min_snap)).fetchall()
@@ -268,12 +285,13 @@ def load_latest_scores(
 def load_acc_hold_history(
     conn: sqlite3.Connection, chain: str, token_address: str
 ) -> list[tuple[str, float]]:
+    s3_clause = _s3_valid_clause(conn, "src_db")
     rows = conn.execute(
-        """
+        f"""
         SELECT snapshot_time,
                ROUND(SUM(CASE WHEN is_accumulating=1 THEN hold_percentage ELSE 0 END), 4) AS acc_hold
         FROM src_db.bubblemap_holders
-        WHERE chain=? AND token_address=?
+        WHERE chain=? AND token_address=?{s3_clause}
         GROUP BY snapshot_time
         ORDER BY snapshot_time ASC
         """,

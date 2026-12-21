@@ -262,8 +262,9 @@ def migration_analysis(src, sumdb):
     d7 = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     d14 = (now - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
 
+    s3_sql = _hr_s3_valid_clause(src)
     tokens = src.execute(
-        "SELECT DISTINCT token_address FROM bubblemap_holders"
+        f"SELECT DISTINCT token_address FROM bubblemap_holders WHERE 1=1{s3_sql}"
     ).fetchall()
 
     sym_map = {}
@@ -287,14 +288,14 @@ def migration_analysis(src, sumdb):
             return None
         new_rows = src.execute(
             "SELECT wallet_address, rank, hold_percentage, is_accumulating "
-            "FROM bubblemap_holders WHERE token_address=? AND snapshot_time=? "
-            "AND rank<=100 AND is_cex=0 AND is_contract=0",
+            f"FROM bubblemap_holders WHERE token_address=? AND snapshot_time=? "
+            f"AND rank<=100 AND is_cex=0 AND is_contract=0{s3_sql}",
             (addr, latest)
         ).fetchall()
         old_rows = src.execute(
             "SELECT wallet_address, rank, hold_percentage, is_accumulating "
-            "FROM bubblemap_holders WHERE token_address=? AND snapshot_time=? "
-            "AND rank<=100 AND is_cex=0 AND is_contract=0",
+            f"FROM bubblemap_holders WHERE token_address=? AND snapshot_time=? "
+            f"AND rank<=100 AND is_cex=0 AND is_contract=0{s3_sql}",
             (addr, old_snap)
         ).fetchall()
         if not new_rows or not old_rows:
@@ -319,27 +320,27 @@ def migration_analysis(src, sumdb):
         sym = sym_map.get(addr, "")
 
         latest = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=?", (addr,)
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=?{s3_sql}", (addr,)
         ).fetchone()[0]
         if not latest:
             continue
 
         old7 = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?",
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
             (addr, d7)
         ).fetchone()[0]
         old14 = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?",
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
             (addr, d14)
         ).fetchone()[0]
 
         # V5: 24h/72h 快照
         old1 = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?",
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
             (addr, d1)
         ).fetchone()[0]
         old3 = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?",
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
             (addr, d3)
         ).fetchone()[0]
 
@@ -984,8 +985,20 @@ def evaluate_whale_divergence(price_chg_24h, top10_delta_24h):
     return 0
 
 
+
+def _hr_s3_valid_clause(conn) -> str:
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(bubblemap_holders)").fetchall()}
+    except Exception:
+        return ""
+    if "gecko_gate_reason" in cols:
+        return " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'"
+    return ""
+
+
 def load_double_track_metrics(src, addresses=None):
     """从 select.db 批量读取最新快照的浓度、大盘分、精英分"""
+    s3_sql = _hr_s3_valid_clause(src)
     result = {}
     if not addresses:
         try:
@@ -1001,7 +1014,7 @@ def load_double_track_metrics(src, addresses=None):
         try:
             # 1. 查找该代币最新快照时间
             mx_row = src.execute(
-                "SELECT MAX(snapshot_time) as mx FROM bubblemap_holders WHERE token_address=?",
+                f"SELECT MAX(snapshot_time) as mx FROM bubblemap_holders WHERE token_address=?{s3_sql}",
                 (addr,)
             ).fetchone()
             if not mx_row or not mx_row[0]:
@@ -1009,7 +1022,7 @@ def load_double_track_metrics(src, addresses=None):
             mx = mx_row[0]
 
             # 2. 查询最新快照下的统计信息 (有复合索引极速)
-            rows = src.execute("""
+            rows = src.execute(f"""
                 SELECT 
                     SUM(CASE WHEN is_cex=0 AND is_dex=0 AND is_contract=0 THEN 1 ELSE 0 END) as real_user_count,
                     SUM(CASE WHEN is_accumulating=1 THEN 1 ELSE 0 END) as acc_count,
@@ -1017,7 +1030,7 @@ def load_double_track_metrics(src, addresses=None):
                     AVG(CASE WHEN is_cex=0 AND is_dex=0 AND is_contract=0
                               THEN acc_score ELSE NULL END) as macro_score
                 FROM bubblemap_holders
-                WHERE token_address=? AND snapshot_time=?
+                WHERE token_address=? AND snapshot_time=?{s3_sql}
             """, (addr, mx)).fetchone()
 
             if rows:
@@ -1346,11 +1359,12 @@ def whale_behavior_alert(src, sumdb):
     STABLE_THRESHOLD = 0.01  # hold_amount 变化 < 1% 视为稳定
     MIN_STABLE_SNAPS = 3     # 至少连续 3 个稳定快照才算 DORMANT
 
+    s3_sql = _hr_s3_valid_clause(src)
     for addr, sym in acc_tokens.items():
         # ── 取最近 6 个快照 ──
         snaps = src.execute(
             "SELECT DISTINCT snapshot_time FROM bubblemap_holders "
-            "WHERE token_address = ? ORDER BY snapshot_time DESC LIMIT 6",
+            f"WHERE token_address = ?{s3_sql} ORDER BY snapshot_time DESC LIMIT 6",
             (addr,)
         ).fetchall()
         if len(snaps) < 2:
@@ -1364,13 +1378,13 @@ def whale_behavior_alert(src, sumdb):
             "SELECT wallet_address, hold_amount, acc_score, buy_cnt, sell_cnt, "
             "       dex_ratio, hold_percentage "
             "FROM bubblemap_holders "
-            "WHERE token_address = ? AND snapshot_time = ? AND is_accumulating = 1",
+            f"WHERE token_address = ? AND snapshot_time = ? AND is_accumulating = 1{s3_sql}",
             (addr, latest_snap)
         ).fetchall()
         prev_rows = src.execute(
             "SELECT wallet_address, hold_amount "
             "FROM bubblemap_holders "
-            "WHERE token_address = ? AND snapshot_time = ? AND is_accumulating = 1",
+            f"WHERE token_address = ? AND snapshot_time = ? AND is_accumulating = 1{s3_sql}",
             (addr, prev_snap)
         ).fetchall()
 
@@ -1388,7 +1402,7 @@ def whale_behavior_alert(src, sumdb):
         
         hist_rows = src.execute(
             f"SELECT wallet_address, snapshot_time, hold_amount FROM bubblemap_holders "
-            f"WHERE token_address = ? AND snapshot_time IN ({placeholders}) AND is_accumulating = 1",
+            f"WHERE token_address = ? AND snapshot_time IN ({placeholders}) AND is_accumulating = 1{s3_sql}",
             [addr] + snap_times
         ).fetchall()
         
@@ -1533,6 +1547,7 @@ def hop2_analysis(src, sumdb):
     total_with_hop2 = 0
     total_tokens = len(tokens)
 
+    s3_sql = _hr_s3_valid_clause(src)
     for t in tokens:
         addr = t["token_address"]
         sym = t["token_symbol"] or "?"
@@ -1540,13 +1555,13 @@ def hop2_analysis(src, sumdb):
 
         # 快速查出最新快照时间
         mx_row = src.execute(
-            "SELECT MAX(snapshot_time) as mx FROM bubblemap_holders WHERE token_address=?", (addr,)
+            f"SELECT MAX(snapshot_time) as mx FROM bubblemap_holders WHERE token_address=?{s3_sql}", (addr,)
         ).fetchone()
         if not mx_row or not mx_row[0]:
             continue
         mx = mx_row[0]
 
-        row = src.execute("""
+        row = src.execute(f"""
             SELECT
                 COUNT(*)                                                              AS total_holders,
                 COALESCE(SUM(is_accumulating), 0)                                     AS acc_count,
@@ -1567,7 +1582,7 @@ def hop2_analysis(src, sumdb):
                 AVG(CASE WHEN is_accumulating = 1 THEN dex_ratio_hop2 END)            AS hop2_avg
             FROM bubblemap_holders
             WHERE token_address = ?
-              AND snapshot_time = ?
+              AND snapshot_time = ?{s3_sql}
         """, [addr, mx]).fetchone()
 
         if not row or (row["total_holders"] or 0) == 0:
