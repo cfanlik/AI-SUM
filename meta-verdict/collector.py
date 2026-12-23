@@ -813,7 +813,7 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
     except Exception:
         pass
     h2_infra_sql = "".join(
-        f" AND COALESCE({ic}, 0) = 0" for ic in ("is_cex", "is_contract") if ic in bh_cols
+        f" AND COALESCE({ic}, 0) = 0" for ic in ("is_cex", "is_contract", "is_supernode") if ic in bh_cols
     )
     h2_s3_sql = " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'" if "gecko_gate_reason" in bh_cols else ""
 

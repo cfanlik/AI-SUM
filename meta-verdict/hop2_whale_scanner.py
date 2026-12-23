@@ -39,6 +39,11 @@ def scan_hop2_whales(
         return result
 
     cursor = src_conn.cursor()
+    try:
+        _bh_cols = {r[1] for r in cursor.execute("PRAGMA table_info(bubblemap_holders)").fetchall()}
+    except Exception:
+        _bh_cols = set()
+    _sn_sql = " AND COALESCE(is_supernode, 0) = 0" if "is_supernode" in _bh_cols else ""
 
     for t in tokens:
         chain = t.get("chain", "")
@@ -72,13 +77,13 @@ def scan_hop2_whales(
 
         # 3. 物理查询最新快照中二跳推断大户 (dex_ratio_hop2 >= 0.5 且 非CEX 非合约)
         try:
-            h_rows = cursor.execute("""
+            h_rows = cursor.execute(f"""
                 SELECT rank, wallet_address, hold_amount, hold_percentage, buy_amt_usd,
                        dex_ratio, dex_ratio_hop2,
                        acc_score, is_accumulating
                 FROM bubblemap_holders
                 WHERE chain = ? AND token_address = ? AND snapshot_time = ?
-                  AND is_cex = 0 AND is_contract = 0
+                  AND is_cex = 0 AND is_contract = 0{_sn_sql}
                   AND (dex_ratio_hop2 IS NOT NULL AND dex_ratio_hop2 >= 0.5)
                 ORDER BY hold_percentage DESC
             """, (chain, addr, latest_snap)).fetchall()
