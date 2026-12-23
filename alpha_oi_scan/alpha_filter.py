@@ -122,7 +122,9 @@ def evaluate_alpha_token(
     gain_90d = float(token_meta.get("gain_90d_ratio") or 1.0)
     price = float(token_meta.get("price_now") or 0.0)
 
-    has_mcap = mcap > 0
+    mcap_reliable = bool(token_meta.get("mcap_reliable", True))
+    mcap_invalid_reason = str(token_meta.get("mcap_invalid_reason") or "").strip()
+    has_mcap = (mcap > 0) and mcap_reliable and (not mcap_invalid_reason)
     oi_ratio = (oi_usd / mcap) if has_mcap else 0.0
 
     # 门槛 1: 必须为 BSC 链
@@ -131,8 +133,10 @@ def evaluate_alpha_token(
     is_oi_5m = (oi_usd >= 5_000_000)
 
     risk_flags = []
+    if mcap_invalid_reason:
+        risk_flags.append(mcap_invalid_reason)
     
-    # 阶段判定与分类（缺失市值数据时禁止赋 999 误判 L3-Crash-Risk）
+    # 阶段判定与分类（缺失或不可靠市值数据时禁止误判 L3-Crash-Risk / L2-Squeeze）
     if has_mcap and (oi_ratio > 0.70 or oi_ratio > 1.0):
         stage = "🛑 L3-Crash-Risk"
         verdict = "超杠杆博弈危险区"
@@ -160,7 +164,7 @@ def evaluate_alpha_token(
     else:
         stage = "─ L4-观察/未达标"
         verdict = "常态观察标的"
-        if not has_mcap:
+        if not has_mcap and not mcap_invalid_reason:
             risk_flags.append("缺失市值数据(暂不计杠杆比)")
         if not is_oi_5m:
             risk_flags.append(f"合约持仓不足5M(${oi_usd/1e6:.1f}M)")
@@ -285,19 +289,63 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
             except Exception:
                 pass
 
+        mcap_reliable = True
+        mcap_invalid_reason = ""
+        gk_mcap_raw = 0.0
+        gk_fdv_raw = 0.0
+        gk_reserve = 0.0
+        gk_scan_time = ""
+        gk_price = 0.0
+        mcap_from_gk = False
         if addr:
             gk = conn.execute("""
-                SELECT COALESCE(NULLIF(market_cap_usd, 0), fdv_usd, 0), price_usd
+                SELECT COALESCE(NULLIF(market_cap_usd, 0), fdv_usd, 0),
+                       price_usd,
+                       COALESCE(market_cap_usd, 0),
+                       COALESCE(fdv_usd, 0),
+                       COALESCE(reserve_usd, 0),
+                       COALESCE(scan_time, '')
                 FROM src_db.gecko_market_data
                 WHERE LOWER(token_address) = LOWER(?)
                 ORDER BY COALESCE(reserve_usd, 0) DESC, scan_time DESC LIMIT 1
             """, (addr,)).fetchone()
             if gk and gk[0]:
                 mcap = float(gk[0])
+                gk_price = float(gk[1] or 0.0)
+                gk_mcap_raw = float(gk[2] or 0.0)
+                gk_fdv_raw = float(gk[3] or 0.0)
+                gk_reserve = float(gk[4] or 0.0)
+                gk_scan_time = str(gk[5] or "")
+                mcap_from_gk = True
             elif mcap <= 0:
                 tn = conn.execute("SELECT market_cap_usd FROM src_db.token_names WHERE LOWER(token_address)=?", (addr.lower(),)).fetchone()
                 if tn and tn[0] and float(tn[0]) > 0:
                     mcap = float(tn[0])
+
+        # 市值可靠性 5 重白盒校验（零单币硬编码，拦截跨链包装/市值倒挂/死池/陈旧快照/价格错配）
+        if mcap > 0:
+            if not alpha_info:
+                # 非 alpha_tokens_daily 登记标的严禁拿单链映射/包装合约市值除全网永续 OI 判 L3/L2
+                mcap_reliable = False
+                mcap_invalid_reason = "NON_ALPHA_CROSSCHAIN_UNVERIFIED"
+            elif gk_mcap_raw > 0 and gk_fdv_raw > 0 and gk_mcap_raw > gk_fdv_raw * 1.05:
+                mcap_reliable = False
+                mcap_invalid_reason = f"MCAP_DATA_CONFLICT(mcap={gk_mcap_raw/1e6:.1f}M>fdv={gk_fdv_raw/1e6:.1f}M)"
+            elif (mcap_from_gk and gk_reserve > 0 and gk_reserve < 10000.0) or mcap < 50000.0:
+                mcap_reliable = False
+                mcap_invalid_reason = f"MCAP_LOW_LIQ_POOL(liq=${gk_reserve:.0f},mc=${mcap:.0f})"
+            elif gk_price > 0 and price > 0 and abs(gk_price - price) / price > 0.50:
+                mcap_reliable = False
+                mcap_invalid_reason = f"MCAP_PRICE_MISMATCH(gk={gk_price:.6g},perp={price:.6g})"
+            elif gk_scan_time:
+                try:
+                    _gk_dt = datetime.strptime(gk_scan_time[:19], "%Y-%m-%d %H:%M:%S")
+                    _sc_dt = datetime.strptime(scan_time[:19], "%Y-%m-%d %H:%M:%S")
+                    if (_sc_dt - _gk_dt).total_seconds() > 14 * 86400:
+                        mcap_reliable = False
+                        mcap_invalid_reason = f"MCAP_STALE_GT14D({gk_scan_time[:10]})"
+                except Exception:
+                    pass
 
             # 查 Top 20 链上控盘度：强制走 (chain, token_address, snapshot_time) 组合索引，杜绝无快照聚合与跨链漏查
             if addr.startswith("0x") and (chain.upper() in ("BSC", "56") or "BSC" in chain.upper()):
@@ -328,6 +376,8 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
             "chain": chain,
             "total_oi_usd": oi_usd,
             "market_cap_usd": mcap,
+            "mcap_reliable": mcap_reliable,
+            "mcap_invalid_reason": mcap_invalid_reason,
             "oi_change_24h": oi_chg24,
             "oi_change_48h": oi_chg48,
             "top20_ratio": top20_ratio,
