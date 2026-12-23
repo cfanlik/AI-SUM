@@ -836,20 +836,44 @@ def generate_report(
                 verdict_str = item["decision_verdict"]
                 strat_str = item["strategy"]
                 md_lines.append(f"| {sym_str} | {stage_str} | {oi_str} | {chg_str} | {fr_str} | {lsr_str} | {verdict_str} | {strat_str} |")
+            cal_sum = crash_res.get("calibration_summary") or {}
+            cal_line = ""
+            if cal_sum:
+                cal_line = (
+                    f"> **60d 动态校准权重** (`{cal_sum.get('weight_mode', 'EQUAL_FALLBACK')}` | "
+                    f"`{cal_sum.get('status', 'N/A')}` | `n={cal_sum.get('sample_n', 0)}` | "
+                    f"做空条件提升 `dist_lift={cal_sum.get('dist_cond_lift_24h')}%` (active={cal_sum.get('dist_resonance_active', 0)}) | "
+                    f"护盘动态阈值 `P{int(float(cal_sum.get('whale_lock_quantile') or 0.5)*100)}={cal_sum.get('whale_lock_rho_threshold')}`)"
+                )
             md_lines.extend([
                 "",
                 "### ⏳ 看板 D：连续 5 轮高杠杆多快照时序演进轨迹与波动度 (Window = 5 Snapshots)",
-                "| 代币 (Symbol) | 5 轮持仓演化轨迹 (OI Trajectory) | 初值 → 现值 | 拟合增量 (Δ OI) | 波动度 (σ) | 动态时序演化定性 |",
-                "| :---: | :--- | :---: | :---: | :---: | :--- |",
             ])
-            for t in crash_res.get("trajectory_top", [])[:15]:
+            if cal_line:
+                md_lines.append(cal_line)
+            md_lines.extend([
+                "| 代币 (Symbol) | 5 轮持仓演化轨迹 (OI Trajectory) | 初值 → 现值 | 拟合增量 (Δ3/Δ5) | 连升/连降 | px5 / LSR / FR | R² / σ | 动态分 (多/空) | 信号与护盘标签 | 动态时序演化定性 |",
+                "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
+            ])
+            for t in crash_res.get("trajectory_top", [])[:20]:
                 sym_str = f"**{t['symbol']}**"
                 traj_str = f"`{t['trajectory_str']}`"
                 range_str = f"${t['init_oi']:.1f}M → ${t['curr_oi']:.1f}M"
-                delta_str = f"**{t['delta_oi']:+.2f}M ({t['pct_oi']:+.1f}%)**"
-                sigma_str = f"{t['std_oi']:.2f} (norm {t['sigma_norm']:.2f})"
+                p3 = t.get("pct3")
+                p5 = t.get("pct5", t.get("pct_oi", 0.0))
+                delta_str = f"**{t['delta_oi']:+.2f}M ({p5:+.1f}%)**" + (f" / Δ3:{p3:+.1f}%" if p3 is not None else "")
+                step_str = f"↑{t.get('up_steps', 0)}/↓{t.get('dn_steps', 0)}"
+                px_fr_str = f"{t.get('px_pct5', 0.0):+.1f}% / {t.get('long_short_ratio', 1.0):.2f} / {t.get('funding_rate', 0.0)*100:+.3f}%"
+                sigma_str = f"R²={t.get('r2_linearity', 0.0):.2f} / σ={t['sigma_norm']:.2f}"
+                score_str = f"{t.get('long_composite_score', 0.0):.1f} / {t.get('short_composite_score', 0.0):.1f}"
+                tags = [x for x in str(t.get("matched_signals") or "").split(",") if x]
+                if t.get("double_short_resonance"):
+                    tags.append("DOUBLE_SHORT_RESONANCE")
+                if t.get("whale_lock_guard"):
+                    tags.append("WHALE_LOCK_GUARD")
+                tag_str = "`" + ",".join(tags) + "`" if tags else "—"
                 thesis_str = t["thesis"]
-                md_lines.append(f"| {sym_str} | {traj_str} | {range_str} | {delta_str} | {sigma_str} | {thesis_str} |")
+                md_lines.append(f"| {sym_str} | {traj_str} | {range_str} | {delta_str} | {step_str} | {px_fr_str} | {sigma_str} | {score_str} | {tag_str} | {thesis_str} |")
     except Exception as e:
         logger.error(f"第十一屏构建失败: {e}", exc_info=True)
 

@@ -287,6 +287,16 @@ def run_fast_deriv(root_dir: str, source: str = "fast-deriv") -> int:
             timeout=180,
             check=True,
         )
+        try:
+            subprocess.run(
+                [sys.executable, "alpha_oi_scan/leverage_crash_radar.py", "--calibrate", "--persist"],
+                cwd=root_dir,
+                env=env,
+                timeout=180,
+                check=True,
+            )
+        except Exception as _lcr_err:
+            print(f"[FAST-DERIV] ⚠️ 看板 D 校准与轨迹落盘异常（不阻断 alpha_filter）: {_lcr_err}")
         print(f"[FAST-DERIV] ✓ 2h 衍生品快扫完成 (elapsed={time.time() - t0:.1f}s, source={source})")
         return int(res.returncode)
     except Exception as e:
