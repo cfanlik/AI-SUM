@@ -26,6 +26,33 @@ from futures_helper import get_full_futures_scan_time
 
 logger = logging.getLogger("alpha_filter")
 
+_CHAIN_ALIAS = {
+    "BSC": "bsc",
+    "56": "bsc",
+    "BNB": "bsc",
+    "ETH": "eth",
+    "ETHEREUM": "eth",
+    "1": "eth",
+    "BASE": "base",
+    "8453": "base",
+    "SOL": "sol",
+    "SOLANA": "sol",
+    "501": "sol",
+    "ROBINHOOD": "robinhood",
+    "RH": "robinhood",
+    "4663": "robinhood",
+    "SUI": "sui",
+    "ARBITRUM": "arb",
+    "ARB": "arb",
+}
+
+
+def _normalize_chain_key(chain: str) -> str:
+    raw = str(chain or "").strip().upper()
+    if not raw or raw == "UNKNOWN":
+        return ""
+    return _CHAIN_ALIAS.get(raw, raw.lower())
+
 def get_db_connections(sum_db_path: str = None, src_db_path: str = None):
     if not sum_db_path:
         sum_db_path = os.environ.get("SUM_DB_PATH", "/opt/AI-SUM/select-sum.db")
@@ -235,12 +262,24 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
     alpha_map = {}
     if has_alpha:
         try:
-            for ar in conn.execute("SELECT token_symbol, contract_address, chain FROM src_db.alpha_tokens_daily").fetchall():
+            atd_cols = {r[1] for r in conn.execute("PRAGMA src_db.table_info(alpha_tokens_daily)").fetchall()}
+            order_parts = []
+            if "snapshot_date" in atd_cols:
+                order_parts.append("snapshot_date DESC")
+            if "id" in atd_cols:
+                order_parts.append("id DESC")
+            order_sql = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
+            # 保留已上合约的历史 Alpha 标的映射（不过滤 is_offline=1），按最新日期/最大 id 优先避免老行覆盖新行
+            for ar in conn.execute(
+                f"SELECT token_symbol, contract_address, chain FROM src_db.alpha_tokens_daily{order_sql}"
+            ).fetchall():
                 if ar[0]:
-                    alpha_map[ar[0].upper()] = {
-                        "chain": ar[2] or "BSC",
-                        "address": ar[1] or ""
-                    }
+                    ak = ar[0].upper()
+                    if ak not in alpha_map:
+                        alpha_map[ak] = {
+                            "chain": ar[2] or "BSC",
+                            "address": ar[1] or ""
+                        }
         except Exception as e:
             logger.warning(f"加载 alpha_tokens_daily 异常: {e}")
 
@@ -267,21 +306,34 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
         gain_90d = 1.0
 
         # 对有效链上合约地址（含 EVM/Solana）及 Symbol 多路查询 Gecko/token_names 市值兜底
+        chain_key = _normalize_chain_key(chain)
         base_sym = sym[:-4] if sym.endswith("USDT") and len(sym) > 4 else sym
         if not addr:
             try:
-                tn_match = conn.execute("""
+                tn_sql_base = """
                     SELECT tn.chain, tn.token_address, COALESCE(NULLIF(tn.market_cap_usd, 0), 0)
                     FROM src_db.token_names tn
                     LEFT JOIN src_db.gecko_market_data gk
                         ON gk.chain = tn.chain AND LOWER(gk.token_address) = LOWER(tn.token_address)
-                    WHERE UPPER(tn.symbol) IN (?, ?)
-                    ORDER BY COALESCE(gk.reserve_usd, 0) DESC, gk.scan_time DESC
+                    WHERE UPPER(tn.symbol) IN (?, ?){chain_clause}
+                    ORDER BY (COALESCE(gk.reserve_usd, 0) >= 10000) DESC, gk.scan_time DESC, COALESCE(gk.reserve_usd, 0) DESC
                     LIMIT 1
-                """, (base_sym, sym)).fetchone()
+                """
+                tn_match = None
+                if chain_key:
+                    tn_match = conn.execute(
+                        tn_sql_base.format(chain_clause=" AND LOWER(tn.chain) = LOWER(?)"),
+                        (base_sym, sym, chain_key),
+                    ).fetchone()
+                if not tn_match:
+                    tn_match = conn.execute(
+                        tn_sql_base.format(chain_clause=""),
+                        (base_sym, sym),
+                    ).fetchone()
                 if tn_match:
                     if tn_match[0] and chain == "UNKNOWN":
                         chain = str(tn_match[0]).upper()
+                        chain_key = _normalize_chain_key(chain)
                     if tn_match[1]:
                         addr = str(tn_match[1])
                     if tn_match[2] and float(tn_match[2]) > 0:
@@ -298,7 +350,7 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
         gk_price = 0.0
         mcap_from_gk = False
         if addr:
-            gk = conn.execute("""
+            gk_sql_base = """
                 SELECT COALESCE(NULLIF(market_cap_usd, 0), fdv_usd, 0),
                        price_usd,
                        COALESCE(market_cap_usd, 0),
@@ -306,9 +358,21 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
                        COALESCE(reserve_usd, 0),
                        COALESCE(scan_time, '')
                 FROM src_db.gecko_market_data
-                WHERE LOWER(token_address) = LOWER(?)
-                ORDER BY COALESCE(reserve_usd, 0) DESC, scan_time DESC LIMIT 1
-            """, (addr,)).fetchone()
+                WHERE {chain_clause}LOWER(token_address) = LOWER(?)
+                ORDER BY (COALESCE(reserve_usd, 0) >= 10000) DESC, scan_time DESC, COALESCE(reserve_usd, 0) DESC
+                LIMIT 1
+            """
+            gk = None
+            if chain_key:
+                gk = conn.execute(
+                    gk_sql_base.format(chain_clause="LOWER(chain) = LOWER(?) AND "),
+                    (chain_key, addr),
+                ).fetchone()
+            if not gk:
+                gk = conn.execute(
+                    gk_sql_base.format(chain_clause=""),
+                    (addr,),
+                ).fetchone()
             if gk and gk[0]:
                 mcap = float(gk[0])
                 gk_price = float(gk[1] or 0.0)
