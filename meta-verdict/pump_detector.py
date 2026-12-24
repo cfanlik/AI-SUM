@@ -30,6 +30,14 @@ SUM_DB = os.environ.get("SUM_DB_PATH", "/opt/AI-SUM/select-sum.db")
 REPORT_DIR = os.environ.get("PUMP_REPORT_DIR", "/opt/AI-SUM/report/pump")
 
 
+def _normalize_query_address(token_address):
+    """EVM (0x...) 规范化为小写以命中精确索引；Solana/Sui 等区分大小写地址保持原样。"""
+    s = str(token_address or "").strip()
+    if s.lower().startswith("0x"):
+        return s.lower()
+    return s
+
+
 def connect(path, readonly=False):
     uri = f"file:{path}?mode=ro" if readonly else path
     c = sqlite3.connect(uri, uri=readonly, timeout=60.0)
@@ -468,23 +476,45 @@ def calc_pump_readiness(src, sumdb, token_address, token_symbol, scan_time):
         # 条件1: LP 7d波动率 < 5%
         lp_stable = lp_vol_pct is not None and lp_vol_pct < 5
         
-        # 条件2: 合约 OI 近 3 个快照持续增长
+        q_addr = _normalize_query_address(token_address)
+        # 条件2: 合约 OI 近 3 个快照持续增长 (as_of <= scan_time，消除 LOWER 全表扫描)
         ft_rows = src.execute("""
             SELECT oi_value_usd, funding_rate FROM futures_snapshots
-            WHERE LOWER(token_address)=LOWER(?) ORDER BY scan_time DESC LIMIT 3
-        """, [token_address]).fetchall()
+            WHERE token_address = ? AND scan_time <= ?
+            ORDER BY scan_time DESC LIMIT 3
+        """, [q_addr, scan_time]).fetchall()
         oi_growing = len(ft_rows) == 3 and ft_rows[0]["oi_value_usd"] > ft_rows[2]["oi_value_usd"]
         
         # 条件3: 最新 FR 为负
         fr_negative = len(ft_rows) > 0 and (ft_rows[0]["funding_rate"] or 0) < 0
         
-        # 条件4: 链上吸筹均分近 4 个快照呈上升趋势
-        snap_rows = src.execute("""
-            SELECT AVG(CASE WHEN is_accumulating=1 THEN acc_score END) as avg_score
-            FROM bubblemap_holders
-            WHERE LOWER(token_address)=LOWER(?)
-            GROUP BY snapshot_time ORDER BY snapshot_time DESC LIMIT 4
-        """, [token_address]).fetchall()
+        # 条件4: 链上吸筹均分近 4 个快照呈上升趋势 (两步精确走 idx_bm_token_time 覆盖索引 + as_of <= scan_time)
+        snap_times = [
+            r[0]
+            for r in src.execute(
+                """
+                SELECT DISTINCT snapshot_time
+                FROM bubblemap_holders
+                WHERE token_address = ? AND snapshot_time <= ?
+                ORDER BY snapshot_time DESC LIMIT 4
+                """,
+                [q_addr, scan_time],
+            ).fetchall()
+            if r[0]
+        ]
+        if snap_times:
+            placeholders = ",".join("?" * len(snap_times))
+            snap_rows = src.execute(
+                f"""
+                SELECT AVG(CASE WHEN is_accumulating=1 THEN acc_score END) as avg_score
+                FROM bubblemap_holders
+                WHERE token_address = ? AND snapshot_time IN ({placeholders})
+                GROUP BY snapshot_time ORDER BY snapshot_time DESC
+                """,
+                [q_addr, *snap_times],
+            ).fetchall()
+        else:
+            snap_rows = []
         scores = [r["avg_score"] for r in snap_rows if r["avg_score"]]
         score_rising = len(scores) >= 2 and scores[0] > scores[-1]
         
