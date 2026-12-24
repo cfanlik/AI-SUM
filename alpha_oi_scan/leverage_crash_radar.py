@@ -157,7 +157,7 @@ def ensure_oi_trajectory_tables(conn: sqlite3.Connection) -> None:
             weight_mode TEXT,
             calibration_status TEXT,
             thesis TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT DEFAULT ''
         )
         """
     )
@@ -580,8 +580,8 @@ def persist_oi_trajectories(conn: sqlite3.Connection, trajectories: list[dict], 
                     slope_pct, span_hours, oi_delta_bucket, matched_signals, signal_tag,
                     long_composite_score, short_composite_score, double_short_resonance,
                     whale_lock_guard, lock_rho, lock_rho_threshold,
-                    weight_mode, calibration_status, thesis
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    weight_mode, calibration_status, thesis, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 [
                     (
@@ -619,6 +619,7 @@ def persist_oi_trajectories(conn: sqlite3.Connection, trajectories: list[dict], 
                         t["weight_mode"],
                         t["calibration_status"],
                         t["thesis"],
+                        __import__("datetime").datetime.now(__import__("datetime").timezone(__import__("datetime").timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S"),
                     )
                     for t in trajectories
                 ],

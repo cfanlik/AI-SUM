@@ -20,6 +20,23 @@ import statistics
 import time
 from typing import Any, Optional
 
+try:
+    import sys as _sys
+    _AS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _AS_ROOT not in _sys.path and os.path.exists(os.path.join(_AS_ROOT, "bj_time.py")):
+        _sys.path.insert(0, _AS_ROOT)
+    from bj_time import ensure_beijing_tz as _ensure_bj_tz
+    _ensure_bj_tz()
+except Exception:
+    pass
+
+_TZ_BJ = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def _bj_now_str() -> str:
+    """返回显式北京时间 (UTC+8) 字符串，禁止使用 SQLite CURRENT_TIMESTAMP (UTC)。"""
+    return datetime.datetime.now(_TZ_BJ).strftime("%Y-%m-%d %H:%M:%S")
+
 LONG_FEATURES = [
     "oi_pct5",
     "oi_pct3",
@@ -144,7 +161,7 @@ def ensure_calibration_tables(conn: sqlite3.Connection) -> None:
             whale_lock_rho_threshold REAL,
             whale_lock_quantile REAL DEFAULT 0.50,
             whale_lock_pass_n INTEGER DEFAULT 0,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT DEFAULT ''
         )
         """
     )
@@ -551,6 +568,10 @@ def run_oi_dex_calibration(
                 samples.append(s)
                 last_seen[s["sym"]] = s["ts"]
 
+        # 口径说明:
+        # 1) dex_dist_flag 在全样本 24h/48h 下若 ICIR < 0，已由 _normalize_positive(max(0, ICIR)) 自动归零；
+        # 2) dist_cond_lift_24h / dist_resonance_active 衡量 OI 变动位于 [-30%,-10%] 时的 24h 条件提升，
+        #    48h 行仅作镜像参考，实盘打分统一读取 horizon_hours=24。
         # Nonlinear conditional lift for DOUBLE_SHORT_RESONANCE (OI in [-30%,-10%])
         d1_rets = [-s["r24"] for s in samples if -30.0 <= s["pct5_raw"] <= -10.0 and s["dex_dist_flag"] > 0.0]
         d0_rets = [-s["r24"] for s in samples if -30.0 <= s["pct5_raw"] <= -10.0 and s["dex_dist_flag"] <= 0.0]
@@ -604,8 +625,8 @@ def run_oi_dex_calibration(
                             scan_time, horizon_hours, side, window_days, sample_n, weeks_n,
                             status, weight_mode, weights_icir_json, weights_ic_json, feature_stats_json,
                             dist_cond_lift_24h, dist_cond_n_dist1, dist_cond_n_dist0, dist_resonance_active,
-                            whale_lock_rho_threshold, whale_lock_quantile, whale_lock_pass_n
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            whale_lock_rho_threshold, whale_lock_quantile, whale_lock_pass_n, created_at
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                         """,
                         (
                             rec["scan_time"],
@@ -626,6 +647,7 @@ def run_oi_dex_calibration(
                             rec["whale_lock_rho_threshold"],
                             rec["whale_lock_quantile"],
                             rec["whale_lock_pass_n"],
+                            _bj_now_str(),
                         ),
                     )
             _run_write_with_retry(conn, _do_write)
