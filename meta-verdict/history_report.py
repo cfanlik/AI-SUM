@@ -963,13 +963,27 @@ def ensure_token_history_table(sumdb):
     sumdb.commit()
 
 
-def calc_pnl_ratio(sumdb, addr):
-    """V5: 从 cost_basis_snapshots 计算庄家浮盈率"""
+def calc_pnl_ratio(sumdb, addr, chain: str = ""):
+    """V5: 从近 48h (北京时间) cost_basis_snapshots 计算庄家浮盈率；死快照一律返回 None"""
     try:
-        row = sumdb.execute(
-            "SELECT vwap, gecko_price FROM cost_basis_snapshots "
-            "WHERE token_address=? ORDER BY scan_time DESC LIMIT 1", (addr,)
-        ).fetchone()
+        import sys as _sys
+        from pathlib import Path as _Path
+        _rr = str(_Path(__file__).resolve().parent.parent)
+        if _rr not in _sys.path: _sys.path.insert(0, _rr)
+        from coverage_helper import bj_cutoff_str as _bj_cutoff, table_has_column as _thc
+        cutoff_48h = _bj_cutoff(48.0)
+        if chain and _thc(sumdb, "cost_basis_snapshots", "chain"):
+            row = sumdb.execute(
+                "SELECT vwap, gecko_price FROM cost_basis_snapshots "
+                "WHERE chain=? AND token_address=? AND scan_time >= ? ORDER BY scan_time DESC LIMIT 1",
+                (chain, addr, cutoff_48h),
+            ).fetchone()
+        else:
+            row = sumdb.execute(
+                "SELECT vwap, gecko_price FROM cost_basis_snapshots "
+                "WHERE token_address=? AND scan_time >= ? ORDER BY scan_time DESC LIMIT 1",
+                (addr, cutoff_48h),
+            ).fetchone()
         if not row or not row["vwap"] or row["vwap"] <= 0:
             return None
         return (row["gecko_price"] - row["vwap"]) / row["vwap"] * 100
@@ -1003,7 +1017,7 @@ def load_double_track_metrics(src, addresses=None):
     if not addresses:
         try:
             # 兜底拉取所有有数据的代币地址
-            rows = src.execute("SELECT DISTINCT token_address FROM bubblemap_holders").fetchall()
+            rows = src.execute(f"SELECT DISTINCT token_address FROM bubblemap_holders WHERE 1=1{s3_sql}").fetchall()
             addresses = [r[0] for r in rows if r[0]]
         except Exception:
             return {}
@@ -1338,16 +1352,25 @@ def whale_behavior_alert(src, sumdb):
     if not acc_tokens:
         return ""
 
-    # ── 获取 cost_basis 数据 ──
+    # ── 获取 cost_basis 数据 (强制北京时间 48h 新鲜度门禁，严禁读 44d 死快照) ──
     cb_map = {}  # token_address -> {underwater_pct, vwap, gecko_price}
     try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _rr = str(_Path(__file__).resolve().parent.parent)
+        if _rr not in _sys.path: _sys.path.insert(0, _rr)
+        from coverage_helper import bj_cutoff_str as _bj_cutoff
+        cutoff_48h = _bj_cutoff(48.0)
         for r in sumdb.execute(
             "SELECT token_address, underwater_pct, vwap, gecko_price "
             "FROM cost_basis_snapshots "
-            "WHERE scan_time = (SELECT MAX(scan_time) FROM cost_basis_snapshots)"
+            "WHERE scan_time >= ? AND scan_time = ("
+            "    SELECT MAX(scan_time) FROM cost_basis_snapshots WHERE scan_time >= ?"
+            ")",
+            (cutoff_48h, cutoff_48h),
         ):
             cb_map[r["token_address"]] = {
-                "underwater_pct": r["underwater_pct"] or 0,
+                "underwater_pct": r["underwater_pct"] if r["underwater_pct"] is not None else None,
                 "vwap": r["vwap"] or 0,
                 "gecko_price": r["gecko_price"] or 0,
             }
@@ -1455,14 +1478,14 @@ def whale_behavior_alert(src, sumdb):
 
         # ── DORMANT 统计 ──
         cb = cb_map.get(addr, {})
-        underwater = cb.get("underwater_pct", 0)
+        underwater = cb.get("underwater_pct")
         vwap = cb.get("vwap", 0)
         price = cb.get("gecko_price", 0)
 
-        # 信念评级
+        # 信念评级（underwater 缺失时严禁默认填 0 误判）
         dormant_rate = dormant_count / max(acc_count, 1)
         avg_stable = total_stable_snaps / max(dormant_count, 1)
-        if dormant_rate >= 0.8 and underwater >= 80:
+        if underwater is not None and dormant_rate >= 0.8 and underwater >= 80:
             conviction = "💎套牢不割"
         elif dormant_rate >= 0.7:
             conviction = "🔒强锁仓"
@@ -1521,10 +1544,11 @@ def whale_behavior_alert(src, sumdb):
         ]
         for d in high_conviction[:20]:
             vwap_ratio = f"{d['vwap']/d['price']:.1f}x" if d["price"] > 0 and d["vwap"] > 0 else "—"
+            uw_disp = f"{d['underwater']:.0f}%" if d['underwater'] is not None else "NOT_EVALUATED"
             lines.append(
                 f"| {d['symbol']} | {d['acc_count']} | {d['dormant_count']} "
                 f"| {d['dormant_rate']:.0f}% | {d['avg_stable']:.1f} "
-                f"| {d['underwater']:.0f}% | {vwap_ratio} | {d['conviction']} |"
+                f"| {uw_disp} | {vwap_ratio} | {d['conviction']} |"
             )
         lines.append("")
 

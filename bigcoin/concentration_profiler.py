@@ -62,7 +62,7 @@ def build_concentration(holders: list[dict]) -> ConcentrationProfile:
     dex_vals = []
     all_wallet = True
     for h in holders[:2]:
-        dr = h.get("dex_ratio")
+        dr = h.get("dex_ratio_hop2") if h.get("dex_ratio_hop2") is not None else h.get("dex_ratio")
         if dr is not None:
             dex_vals.append(dr)
         if h.get("is_cex") or h.get("is_contract") or h.get("is_dex"):

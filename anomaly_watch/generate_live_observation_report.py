@@ -87,17 +87,23 @@ def get_latest_market(conn: sqlite3.Connection, chain: str, token: str, cutoff: 
     return conn.execute(query, params).fetchone()
 
 def calculate_holder_metrics(conn: sqlite3.Connection, chain: str, token: str, a_time: str) -> Dict[str, Any]:
+    import sys as _sys
+    from pathlib import Path as _Path
+    _rr = str(_Path(__file__).resolve().parent.parent)
+    if _rr not in _sys.path: _sys.path.insert(0, _rr)
+    from coverage_helper import s3_valid_clause as _s3_valid_clause
+    _s3_sql = _s3_valid_clause(conn)
     latest_time_row = conn.execute(
-        """SELECT MAX(snapshot_time) FROM bubblemap_holders
-           WHERE chain=? AND token_address=? AND snapshot_time<=?""",
+        f"""SELECT MAX(snapshot_time) FROM bubblemap_holders
+           WHERE chain=? AND token_address=? AND snapshot_time<=?{_s3_sql}""",
         (chain, token, a_time)
     ).fetchone()
     latest_time = latest_time_row[0] if latest_time_row else None
 
     prev_cutoff = (parse_dt(a_time) - timedelta(days=7)).isoformat(sep=" ")
     prev_time_row = conn.execute(
-        """SELECT MAX(snapshot_time) FROM bubblemap_holders
-           WHERE chain=? AND token_address=? AND snapshot_time<=?""",
+        f"""SELECT MAX(snapshot_time) FROM bubblemap_holders
+           WHERE chain=? AND token_address=? AND snapshot_time<=?{_s3_sql}""",
         (chain, token, prev_cutoff)
     ).fetchone()
     prev_time = prev_time_row[0] if prev_time_row else None
@@ -113,10 +119,10 @@ def calculate_holder_metrics(conn: sqlite3.Connection, chain: str, token: str, a
             "status": "HOLDER_SNAPSHOT_MISSING"
         }
 
-    sql_rank = """
+    sql_rank = f"""
         SELECT COALESCE(is_accumulating, 0) as is_acc, COALESCE(hold_percentage, 0) as hold_pct, wallet_address
         FROM bubblemap_holders
-        WHERE chain=? AND token_address=? AND snapshot_time=?
+        WHERE chain=? AND token_address=? AND snapshot_time=?{_s3_sql}
         ORDER BY rank ASC LIMIT 300
     """
     latest_holders = conn.execute(sql_rank, (chain, token, latest_time)).fetchall()
@@ -137,10 +143,10 @@ def calculate_holder_metrics(conn: sqlite3.Connection, chain: str, token: str, a
     ratio_val = acc_count / len(latest_holders)
     delta_val = sum(r["hold_pct"] for r in latest_holders) - sum(r["hold_pct"] for r in prev_holders)
 
-    sql_cohort_latest = """
+    sql_cohort_latest = f"""
         SELECT wallet_address, COALESCE(hold_percentage, 0) as hold_pct
         FROM bubblemap_holders
-        WHERE chain=? AND token_address=? AND snapshot_time=?
+        WHERE chain=? AND token_address=? AND snapshot_time=?{_s3_sql}
         ORDER BY rank ASC LIMIT 50
     """
     cohort_latest_rows = conn.execute(sql_cohort_latest, (chain, token, latest_time)).fetchall()
@@ -155,7 +161,7 @@ def calculate_holder_metrics(conn: sqlite3.Connection, chain: str, token: str, a
             SELECT wallet_address, COALESCE(hold_percentage, 0) as hold_pct
             FROM bubblemap_holders
             WHERE chain=? AND token_address=? AND snapshot_time=?
-              AND wallet_address IN ({placeholders})
+              AND wallet_address IN ({placeholders}){_s3_sql}
         """
         prev_cohort_rows = conn.execute(sql_cohort_prev, [chain, token, prev_time] + addresses).fetchall()
         prev_cohort_map = {r["wallet_address"]: r["hold_pct"] for r in prev_cohort_rows}

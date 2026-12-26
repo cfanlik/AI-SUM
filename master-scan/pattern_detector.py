@@ -73,6 +73,8 @@ class PatternResult:
     lp_usd: float = 0.0
     vl_ratio: float = 0.0
     mcap_liq_ratio: float = 0.0
+    flow_coverage: float = 1.0
+    sample_gate: str = "PASS"
 
     @property
     def has_signal(self) -> bool:
@@ -87,7 +89,16 @@ class PatternResult:
 # 模式 A — 地址聚合
 # ============================================================
 
+def _flow_coverage_blocked(diff: SnapshotDiff) -> tuple[bool, float]:
+    min_cov = float(os.getenv("MIN_FLOW_COVERAGE", "0.50"))
+    cov = float(getattr(diff, "flow_coverage", 1.0))
+    return cov < min_cov, cov
+
+
 def detect_pattern_a(diff: SnapshotDiff) -> tuple[Optional[str], dict]:
+    _blocked, _cov = _flow_coverage_blocked(diff)
+    if _blocked:
+        return LEVEL_NONE, {"sample_gate": "INSUFFICIENT_FLOW_COVERAGE", "flow_coverage": _cov}
     turnover = diff.roster_turnover_pct
     new_acc   = diff.new_acc_count
     old_acc   = diff.acc_count_old
@@ -128,6 +139,9 @@ def detect_pattern_a(diff: SnapshotDiff) -> tuple[Optional[str], dict]:
 # ============================================================
 
 def detect_pattern_b(diff: SnapshotDiff) -> tuple[Optional[str], dict]:
+    _blocked, _cov = _flow_coverage_blocked(diff)
+    if _blocked:
+        return LEVEL_NONE, {"sample_gate": "INSUFFICIENT_FLOW_COVERAGE", "flow_coverage": _cov}
     if diff.new_acc_count == 0:
         return LEVEL_NONE, {}
 
@@ -159,6 +173,9 @@ def detect_pattern_b(diff: SnapshotDiff) -> tuple[Optional[str], dict]:
 # ============================================================
 
 def detect_pattern_c(diff: SnapshotDiff) -> tuple[Optional[str], dict, int]:
+    _blocked, _cov = _flow_coverage_blocked(diff)
+    if _blocked:
+        return LEVEL_NONE, {"sample_gate": "INSUFFICIENT_FLOW_COVERAGE", "flow_coverage": _cov}, 0
     hold_new = diff.acc_hold_new
     med      = diff.historical_acc_hold_median
     turnover = diff.roster_turnover_pct
@@ -196,14 +213,21 @@ def detect_pattern_c(diff: SnapshotDiff) -> tuple[Optional[str], dict, int]:
 def detect_pattern_e(diff: SnapshotDiff) -> tuple[Optional[str], dict]:
     """
     双90%阈值判定：institutional_hold_v8 >= 90% AND dex_verified_pct >= 90%
-    数据均为 100 进制 (90.0 = 90%)
+    前置门禁：flow_coverage >= MIN_FLOW_COVERAGE (0.50)，真实模式下 latest_acc_holders >= MIN_DIAMOND_ACC_COUNT (8)。
     """
+    _blocked, _cov = _flow_coverage_blocked(diff)
+    if _blocked:
+        return LEVEL_NONE, {"sample_gate": "INSUFFICIENT_FLOW_COVERAGE", "flow_coverage": _cov}
+    min_acc = int(os.getenv("MIN_DIAMOND_ACC_COUNT", "8"))
+    enforce_acc = getattr(diff, "has_flow_field", False) or os.getenv("ENFORCE_DIAMOND_ACC_GATE", "0") == "1"
+    if enforce_acc and getattr(diff, "latest_acc_holders", 0) < min_acc:
+        return LEVEL_NONE, {"sample_gate": "INSUFFICIENT_ACC_SAMPLE", "acc_holders": getattr(diff, "latest_acc_holders", 0)}
     th_inst = float(os.getenv("DIAMOND_INST_THRESHOLD", "90.0"))
     th_dex  = float(os.getenv("DIAMOND_DEX_THRESHOLD", "90.0"))
 
     if diff.institutional_hold_v8 >= th_inst and diff.dex_verified_pct >= th_dex:
-        return LEVEL_DIAMOND, {"desc": "极低流通+真金吸筹"}
-    return LEVEL_NONE, {}
+        return LEVEL_DIAMOND, {"desc": "极低流通+真金吸筹", "sample_gate": "PASS", "flow_coverage": _cov}
+    return LEVEL_NONE, {"sample_gate": "PASS", "flow_coverage": _cov}
 
 
 # ============================================================
@@ -263,6 +287,14 @@ def detect(ts: TokenTimeSeries) -> Optional[PatternResult]:
         b_level = LEVEL_NONE
         c_level = LEVEL_NONE
 
+    _blocked, _cov = _flow_coverage_blocked(diff)
+    if _blocked:
+        sample_gate = "INSUFFICIENT_FLOW_COVERAGE"
+        a_level = b_level = c_level = e_level = LEVEL_NONE
+    elif e_detail.get("sample_gate") == "INSUFFICIENT_ACC_SAMPLE":
+        sample_gate = "INSUFFICIENT_ACC_SAMPLE"
+    else:
+        sample_gate = "PASS"
     comp_level, triggered = _composite_level(a_level, b_level, c_level, e_level)
 
     return PatternResult(
@@ -293,6 +325,8 @@ def detect(ts: TokenTimeSeries) -> Optional[PatternResult]:
         institutional_hold_v8=diff.institutional_hold_v8,
         hidden_whale_count=diff.hidden_whale_count,
         dex_verified_pct=diff.dex_verified_pct,
+        flow_coverage=_cov,
+        sample_gate=sample_gate,
     )
 
 

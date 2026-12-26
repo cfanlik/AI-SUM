@@ -89,15 +89,17 @@ def run_full_scan(
     if verbose:
         print("  Step 3.6/5: CEX-DEX 协同共振检测...", end=" ")
     import sys
-    sys.path.append("/opt/AI-SUM/meta-verdict")
+    from pathlib import Path
+    _mv_dir = str(Path(__file__).resolve().parent.parent / "meta-verdict")
+    if _mv_dir not in sys.path:
+        sys.path.insert(0, _mv_dir)
     from cex_dex_coordination import check_coordination
     c10_cnt = 0
     for r in all_results:
         coord = check_coordination(conn, r.chain, r.token_address)
-        if coord:
+        if coord and coord.get("triggered") and getattr(r, "sample_gate", "PASS") != "INSUFFICIENT_FLOW_COVERAGE":
             r.composite_level = "EXTREME"
             r.triggered_patterns.append("C10(CEX-DEX-ACC)")
-            r.has_signal = True
             c10_cnt += 1
             if verbose:
                 print(f"\n    [C10] {r.token_symbol} 触发 CEX-DEX 协同共振！(OI 24h: +{coord['oi_change_24h']*100:.1f}%)")

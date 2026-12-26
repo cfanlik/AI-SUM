@@ -133,8 +133,12 @@ def main():
             calib = price_fit_radar.calculate_fit_calibration(r, t_data, conn=conn)
             r.fit_score_delta = calib.fit_delta
             r.calibrated_score = calib.calibrated_score
-            r.lifecycle_status = calib.lifecycle_status
-            r.fit_action_guide = calib.action_guide
+            if getattr(r, "coverage_gate", "PASS") == "INSUFFICIENT_FLOW_COVERAGE" and r.meta_verdict != "DIST":
+                r.lifecycle_status = "INSUFFICIENT_FLOW_COVERAGE"
+                r.fit_action_guide = "新入池流水覆盖不足(<50%)，仅作观察等待补齐基线"
+            else:
+                r.lifecycle_status = calib.lifecycle_status
+                r.fit_action_guide = calib.action_guide
             r._calib_result = calib
 
         screen8_data = price_fit_radar.build_screen8_radar_data(all_arbitrated, conn=conn)
@@ -143,7 +147,11 @@ def main():
         logger.error(f"第八屏构建失败: {e}", exc_info=True)
 
     # 基于内存终审态分流，保证报告与入库 100% 一致
-    acc_list = sorted([r for r in all_arbitrated if r.meta_verdict == "ACC"], key=lambda r: r.meta_score, reverse=True)
+    _min_cov_run = float(os.getenv("MIN_FLOW_COVERAGE", "0.50"))
+    acc_list = sorted([
+        r for r in all_arbitrated
+        if r.meta_verdict == "ACC" and float(getattr(r, "flow_coverage", 1.0)) >= _min_cov_run
+    ], key=lambda r: r.meta_score, reverse=True)
     dist_list = sorted([r for r in all_arbitrated if r.meta_verdict == "DIST"], key=lambda r: r.meta_score)
 
     # ── Step 4: 一次性原子写穿 meta_snapshots 与 token_lifecycle（零二次覆写）──
@@ -263,6 +271,7 @@ def _check_engine_health(conn) -> list[dict]:
         "opus":       ("opus_snapshots",         "scan_time"),
         "whale":      ("whale_snapshots",        "scan_time"),
         "unified":    ("unified_results",        "scan_time"),
+        "cost_basis": ("cost_basis_snapshots",   "scan_time"),
     }
     results = []
     now = datetime.now()

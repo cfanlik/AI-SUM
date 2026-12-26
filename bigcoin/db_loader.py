@@ -4,6 +4,12 @@ ATTACH select.db 只读，提供全部数据查询接口。
 """
 import sqlite3
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in _sys.path:
+    _sys.path.insert(0, _REPO_ROOT)
+from coverage_helper import s3_valid_clause as _s3_valid_clause
 import config
 
 
@@ -28,36 +34,38 @@ def load_all_tokens(conn: sqlite3.Connection) -> list[dict]:
 
 
 def load_snapshot_times(conn, addr: str, chain: str = "") -> list[str]:
-    """查快照时间序列，支持透传 chain 走复合索引"""
+    """查快照时间序列，支持透传 chain 走复合索引并排除 s3_blocked=1 毒化快照"""
+    s3_sql = _s3_valid_clause(conn, db_alias="src")
     if chain:
         rows = conn.execute(
-            "SELECT DISTINCT snapshot_time FROM src.bubblemap_holders "
-            "WHERE chain = ? AND token_address = ? ORDER BY snapshot_time ASC",
+            f"SELECT DISTINCT snapshot_time FROM src.bubblemap_holders "
+            f"WHERE chain = ? AND token_address = ?{s3_sql} ORDER BY snapshot_time ASC",
             (chain, addr),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT DISTINCT snapshot_time FROM src.bubblemap_holders "
-            "WHERE token_address = ? ORDER BY snapshot_time ASC",
+            f"SELECT DISTINCT snapshot_time FROM src.bubblemap_holders "
+            f"WHERE token_address = ?{s3_sql} ORDER BY snapshot_time ASC",
             (addr,),
         ).fetchall()
     return [r["snapshot_time"] for r in rows]
 
 
 def load_top_holders(conn, addr: str, snapshot: str, limit: int = 300, chain: str = "") -> list[dict]:
-    """加载快照 Top 持仓"""
+    """加载快照 Top 持仓（排除 s3_blocked=1 毒化快照）"""
+    s3_sql = _s3_valid_clause(conn, db_alias="src")
     if chain:
         rows = conn.execute(
-            "SELECT * FROM src.bubblemap_holders "
-            "WHERE chain = ? AND token_address = ? AND snapshot_time = ? "
-            "ORDER BY hold_percentage DESC LIMIT ?",
+            f"SELECT * FROM src.bubblemap_holders "
+            f"WHERE chain = ? AND token_address = ? AND snapshot_time = ?{s3_sql} "
+            f"ORDER BY hold_percentage DESC LIMIT ?",
             (chain, addr, snapshot, limit),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM src.bubblemap_holders "
-            "WHERE token_address = ? AND snapshot_time = ? "
-            "ORDER BY hold_percentage DESC LIMIT ?",
+            f"SELECT * FROM src.bubblemap_holders "
+            f"WHERE token_address = ? AND snapshot_time = ?{s3_sql} "
+            f"ORDER BY hold_percentage DESC LIMIT ?",
             (addr, snapshot, limit),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -178,34 +186,35 @@ def load_latest_gecko(conn, addr: str, chain: str = "") -> dict | None:
 
 def load_acc_stats_series(conn, addr: str, chain: str = "", limit: int = 30) -> list[dict]:
     """每个快照的吸筹统计（限制最近 30 期滑动窗口）"""
+    s3_sql = _s3_valid_clause(conn, db_alias="src")
     if chain:
-        snaps = conn.execute("""
+        snaps = conn.execute(f"""
             SELECT DISTINCT snapshot_time
             FROM src.bubblemap_holders
-            WHERE chain = ? AND token_address = ?
+            WHERE chain = ? AND token_address = ?{s3_sql}
             ORDER BY snapshot_time DESC
             LIMIT ?
         """, (chain, addr, limit)).fetchall()
         if not snaps:
             return []
         min_snap = snaps[-1][0]
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT snapshot_time,
                    COUNT(*) as total,
                    SUM(CASE WHEN is_accumulating=1 THEN 1 ELSE 0 END) as acc_cnt,
                    SUM(CASE WHEN is_accumulating=1 THEN hold_percentage ELSE 0 END) as acc_pct
             FROM src.bubblemap_holders
-            WHERE chain = ? AND token_address = ? AND snapshot_time >= ?
+            WHERE chain = ? AND token_address = ? AND snapshot_time >= ?{s3_sql}
             GROUP BY snapshot_time ORDER BY snapshot_time ASC
         """, (chain, addr, min_snap)).fetchall()
     else:
         rows = conn.execute(
-            "SELECT snapshot_time, "
-            "COUNT(*) as total, "
-            "SUM(CASE WHEN is_accumulating=1 THEN 1 ELSE 0 END) as acc_cnt, "
-            "SUM(CASE WHEN is_accumulating=1 THEN hold_percentage ELSE 0 END) as acc_pct "
-            "FROM src.bubblemap_holders WHERE token_address = ? "
-            "GROUP BY snapshot_time ORDER BY snapshot_time ASC",
+            f"SELECT snapshot_time, "
+            f"COUNT(*) as total, "
+            f"SUM(CASE WHEN is_accumulating=1 THEN 1 ELSE 0 END) as acc_cnt, "
+            f"SUM(CASE WHEN is_accumulating=1 THEN hold_percentage ELSE 0 END) as acc_pct "
+            f"FROM src.bubblemap_holders WHERE token_address = ?{s3_sql} "
+            f"GROUP BY snapshot_time ORDER BY snapshot_time ASC",
             (addr,),
         ).fetchall()
     return [dict(r) for r in rows]

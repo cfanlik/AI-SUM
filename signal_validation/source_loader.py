@@ -159,19 +159,26 @@ class SourceLoader:
         conn = self.connect()
         c = conn.cursor()
         
+        import sys as _sys
+        from pathlib import Path as _Path
+        _rr = str(_Path(__file__).resolve().parent.parent)
+        if _rr not in _sys.path: _sys.path.insert(0, _rr)
+        from coverage_helper import s3_valid_clause as _s3_valid_clause
+        hot_s3 = _s3_valid_clause(conn)
         if self.archive_attached:
-            sql = """
+            arch_s3 = _s3_valid_clause(conn, db_alias="archive")
+            sql = f"""
                 SELECT snapshot_time, hold_percentage, 'hot' AS source_partition FROM bubblemap_holders
-                WHERE chain=? AND token_address=? AND snapshot_time<=?
+                WHERE chain=? AND token_address=? AND snapshot_time<=?{hot_s3}
                 UNION ALL
                 SELECT snapshot_time, hold_percentage, 'archive' AS source_partition FROM archive.bubblemap_holders
-                WHERE chain=? AND token_address=? AND snapshot_time<=?
+                WHERE chain=? AND token_address=? AND snapshot_time<=?{arch_s3}
             """
             rows = c.execute(sql, (chain, token_address, max_time_str, chain, token_address, max_time_str)).fetchall()
         else:
-            sql = """
+            sql = f"""
                 SELECT snapshot_time, hold_percentage, 'hot' AS source_partition FROM bubblemap_holders
-                WHERE chain=? AND token_address=? AND snapshot_time<=?
+                WHERE chain=? AND token_address=? AND snapshot_time<=?{hot_s3}
             """
             rows = c.execute(sql, (chain, token_address, max_time_str)).fetchall()
             

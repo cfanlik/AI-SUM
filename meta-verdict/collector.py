@@ -9,6 +9,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in _sys.path:
+    _sys.path.insert(0, _REPO_ROOT)
+from coverage_helper import bj_cutoff_str, compute_flow_coverage, get_min_flow_coverage, s3_valid_clause
 logger = logging.getLogger("meta-verdict")
 
 
@@ -83,6 +89,15 @@ class TokenEngineData:
     resilience_index:   float | None = None     # 来自 token_history 的历史抗跌韧性原始分
     series_std:         float = 0.0             # 前置 5 轮标准差 (供 arbitrate 判定)
     hist_scores:        list = field(default_factory=list)  # 最近历史轮次得分
+
+    # ── P0-B / P0-C: 流水覆盖率与成本引擎在线状态 ──
+    flow_coverage:      float = 1.0
+    coverage_gate:      str = "PASS"
+    cb_sample_n:        int = 0
+    cb_source:          str = "none"
+    cb_engine_online:   bool = False
+    raw_master_signal:  str = ""
+    raw_unified_signal: str = ""
 
 
 def get_connection() -> sqlite3.Connection:
@@ -247,19 +262,29 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
             tokens[k].top10_hold = r["top5_hold"]
         tokens[k].engine_hits += 1
 
-    # ── 5. cost-basis-scan ──
+    # ── 5. cost-basis-scan (北京时间 48h 新鲜度门禁 + 在线状态探测) ──
+    cb_cutoff_48h = bj_cutoff_str(48.0)
+    cb_engine_online = False
+    try:
+        _cb_fresh = conn.execute(
+            "SELECT COUNT(*) FROM cost_basis_snapshots WHERE scan_time >= ?",
+            (cb_cutoff_48h,),
+        ).fetchone()
+        cb_engine_online = bool(_cb_fresh and _cb_fresh[0] > 0)
+    except Exception:
+        cb_engine_online = False
     rows = conn.execute("""
         SELECT c.*
         FROM cost_basis_snapshots c
         INNER JOIN (
             SELECT chain, token_address, MAX(scan_time) AS latest
             FROM cost_basis_snapshots
-            WHERE scan_time >= datetime('now', '-48 hours')
+            WHERE scan_time >= ?
             GROUP BY chain, token_address
         ) m ON c.chain=m.chain AND c.token_address=m.token_address AND c.scan_time=m.latest
         WHERE c.verdict != 'NEUTRAL'
-          AND c.scan_time >= datetime('now', '-48 hours')
-    """).fetchall()
+          AND c.scan_time >= ?
+    """, (cb_cutoff_48h, cb_cutoff_48h)).fetchall()
     for r in rows:
         k = key(r["chain"], r["token_address"])
         if k not in tokens:
@@ -272,7 +297,12 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
         tokens[k].cb_gecko_price  = r["gecko_price"] or 0
         tokens[k].cb_windfall_pct = r["windfall_pct"] or 0
         tokens[k].cb_signals      = r["triggered_signals"] or ""
+        tokens[k].cb_source       = "cost_basis" if (tokens[k].cb_vwap or 0) > 0 else "none"
+        if "cost_holders_count" in r.keys() and r["cost_holders_count"]:
+            tokens[k].cb_sample_n = int(r["cost_holders_count"])
         tokens[k].engine_hits += 1
+    for _tk in tokens.values():
+        _tk.cb_engine_online = cb_engine_online
 
     # ── 跨库深度与时序风险差分分析 ──
     try:
@@ -289,6 +319,8 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
         ]
         infra_sql = ("\n                      " + "\n                      ".join(infra_clauses)) if infra_clauses else ""
         has_gmgn_avg_price = "gmgn_avg_price" in bh_cols_set
+        has_buy_amt_usd = "buy_amt_usd" in bh_cols_set
+        min_flow_cov = get_min_flow_coverage()
         s3_sql = " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'" if "gecko_gate_reason" in bh_cols_set else ""
 
         for k, t in tokens.items():
@@ -373,6 +405,24 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                 if row_t_latest and row_t_latest[0]:
                     latest_snap_time = row_t_latest[0]
 
+                    # Step 0: 计算最新净快照真实用户流水覆盖率 (flow_coverage >= 0.50 门禁)
+                    if has_buy_amt_usd:
+                        _flag_cols = [c for c in ("is_cex", "is_dex", "is_contract", "is_supernode") if c in bh_cols_set]
+                        _sel_cols = ", ".join(["buy_amt_usd"] + _flag_cols)
+                        cov_rows = [dict(cr) for cr in conn.execute(f"""
+                            SELECT {_sel_cols} FROM src.bubblemap_holders
+                            WHERE chain = ? AND token_address = ? AND snapshot_time = ?{s3_sql}
+                        """, (t.chain, t.token_address, latest_snap_time)).fetchall()]
+                        t.flow_coverage = compute_flow_coverage(cov_rows)
+                        if t.flow_coverage < min_flow_cov:
+                            t.coverage_gate = "INSUFFICIENT_FLOW_COVERAGE"
+                            t.raw_master_signal = t.master_signal
+                            t.raw_unified_signal = t.unified_signal
+                            if t.master_signal in ("DIAMOND", "RED", "YELLOW"):
+                                t.master_signal = ""
+                            if t.unified_signal in ("DIAMOND", "RED", "YELLOW"):
+                                t.unified_signal = ""
+
                     # Step 1: 提取当前快照吸筹地址集合与持币 (固定 3 参数预编译查询)
                     curr_wallets_rows = conn.execute(f"""
                         SELECT wallet_address, hold_amount FROM src.bubblemap_holders
@@ -380,7 +430,7 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                           AND is_accumulating = 1{s3_sql}
                     """, (t.chain, t.token_address, latest_snap_time)).fetchall()
 
-                    # 当 cost_basis_snapshots 停滞缺失时，用同源 bubblemap_holders.gmgn_avg_price 中位数回退填充 cb_vwap
+                    # 当 cost_basis_snapshots 停滞缺失时，用同源 bubblemap_holders.gmgn_avg_price 中位数回退填充 cb_vwap 并记录样本数 n
                     if has_gmgn_avg_price and t.cb_vwap <= 0:
                         avg_rows = conn.execute(f"""
                             SELECT gmgn_avg_price FROM src.bubblemap_holders
@@ -391,6 +441,8 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                             vals = sorted(float(ar[0]) for ar in avg_rows if ar[0] and ar[0] > 0)
                             if vals:
                                 n_v = len(vals)
+                                t.cb_sample_n = n_v
+                                t.cb_source = "gmgn_fallback"
                                 t.cb_vwap = vals[n_v // 2] if (n_v % 2) else (vals[n_v // 2 - 1] + vals[n_v // 2]) / 2.0
                                 cur_p = t.cb_gecko_price or t.price_usd
                                 if cur_p > 0 and t.cb_vwap > 0 and t.cb_windfall_pct == 0:
@@ -883,9 +935,9 @@ def collect_hop2_tracking(sum_conn: sqlite3.Connection, scan_time: str, tokens_t
         
         price_row = sum_conn.execute(
             "SELECT price_usd FROM src.gecko_market_data "
-            "WHERE token_address = ? AND price_usd > 0 "
+            "WHERE chain = ? AND token_address = ? AND price_usd > 0 "
             "ORDER BY scan_time DESC LIMIT 1",
-            [addr]
+            [chain, addr]
         ).fetchone()
         price = price_row[0] if price_row else 0
         

@@ -411,16 +411,19 @@ def run_alpha_scan(conn: sqlite3.Connection = None, oi_threshold: float = 0.25) 
                 except Exception:
                     pass
 
-            # 查 Top 20 链上控盘度：强制走 (chain, token_address, snapshot_time) 组合索引，杜绝无快照聚合与跨链漏查
+            # 查 Top 20 链上控盘度：动态小写 chain + 毒化过滤 + 组合索引
             if addr.startswith("0x") and (chain.upper() in ("BSC", "56") or "BSC" in chain.upper()):
-                top20_row = conn.execute("""
+                from coverage_helper import s3_valid_clause as _s3_valid_clause
+                _bm_chain = "bsc" if chain.upper() in ("BSC", "56") or "BSC" in chain.upper() else chain.lower()
+                _s3_sql = _s3_valid_clause(conn, db_alias="src_db")
+                top20_row = conn.execute(f"""
                     SELECT SUM(hold_percentage)
                     FROM src_db.bubblemap_holders
-                    WHERE chain = 'bsc' AND token_address = ? AND rank <= 20
+                    WHERE chain = ? AND token_address = ? AND rank <= 20{_s3_sql}
                     AND snapshot_time = (
-                        SELECT MAX(snapshot_time) FROM src_db.bubblemap_holders WHERE chain = 'bsc' AND token_address = ?
+                        SELECT MAX(snapshot_time) FROM src_db.bubblemap_holders WHERE chain = ? AND token_address = ?{_s3_sql}
                     )
-                """, (addr, addr)).fetchone()
+                """, (_bm_chain, addr, _bm_chain, addr)).fetchone()
                 if top20_row and top20_row[0]:
                     top20_ratio = float(top20_row[0]) / 100.0
 

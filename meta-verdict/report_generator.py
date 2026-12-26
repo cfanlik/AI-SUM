@@ -102,13 +102,33 @@ def generate_report(
 ) -> str:
     """终端 + MD 双输出 (四屏标准决策驾驶舱)"""
 
-    all_ranked = acc_list + [r for r in dist_list if r not in acc_list]
+    # P0-B: 正式第一屏 / 第二屏 ACC 榜仅纳入 flow_coverage >= 0.50 的成熟标的
+    _min_cov_rg = float(os.getenv("MIN_FLOW_COVERAGE", "0.50"))
+    def _is_low_cov(x) -> bool:
+        return (
+            getattr(x, "coverage_gate", "PASS") == "INSUFFICIENT_FLOW_COVERAGE"
+            or float(getattr(x, "flow_coverage", 1.0)) < _min_cov_rg
+        )
+    mature_acc_list = [r for r in acc_list if not _is_low_cov(r)]
+    all_ranked = mature_acc_list + [r for r in dist_list if r not in mature_acc_list]
     all_ranked.sort(key=lambda x: x.meta_score, reverse=True)
+
+    # P0-C: 动态计算在线引擎状态（4/5 vs 5/5）
+    _cb_online = False
+    if health:
+        for _h in health:
+            if _h.get("engine") in ("cost_basis", "cost-basis") and _h.get("status") == "✅":
+                _cb_online = True
+                break
+    _pool_all = all_arbitrated if all_arbitrated else (acc_list + dist_list)
+    if not _cb_online and _pool_all:
+        _cb_online = any(bool(getattr(x, "cb_engine_online", False)) for x in _pool_all)
+    _engine_status_str = "🏥 5/5 引擎在线" if _cb_online else "🏥 4/5 引擎在线 (cost-basis 停用, C2 均价补位)"
 
     # ── 1. 终端概览 ──
     print(f"\n{'='*80}")
     print(f"🔮 Meta-Verdict 决策总控驾驶舱 (Master Cockpit) | {scan_time}")
-    print(f"   有效评估: {all_count} | 🎯 吸筹共振: {len(acc_list)} | 💀 出货派发: {len(dist_list)}")
+    print(f"   有效评估: {all_count} | 🎯 吸筹共振: {len(mature_acc_list)} | 💀 出货派发: {len(dist_list)}")
     print(f"{'='*80}")
 
     # ── 2. 分类红绿灯标的 ──
@@ -130,7 +150,7 @@ def generate_report(
     md_lines = [
         f"# 🔮 Meta-Verdict 全局决策总控驾驶舱 (Master Cockpit) — {scan_time}",
         f"",
-        f"> **全局概览**: 纳入评估代币 `{all_count}` 个 | 🎯 吸筹共振 `{len(acc_list)}` 个 | 💀 派发出货 `{len(dist_list)}` 个 | 🌊 稳定币潮汐 `{tide_str}` | 🏥 5 引擎全部在线",
+        f"> **全局概览**: 纳入评估代币 `{all_count}` 个 | 🎯 吸筹共振 `{len(mature_acc_list)}` 个 | 💀 派发出货 `{len(dist_list)}` 个 | 🌊 稳定币潮汐 `{tide_str}` | {_engine_status_str}",
         f"> **交互说明**: 点击任意表格中的【代币】名称，即可在右侧弹出查看 **🔥 60天持币正相关性 (ρ)** 真实面积图、生命周期及积分时序。",
         f"",
         f"---",
@@ -238,13 +258,20 @@ def generate_report(
         vl_str = f"{r.vl_ratio:.2f}x" if r.vl_ratio > 0 else "—"
         inst_str = f"{r.institutional_hold:.1f}%" if r.institutional_hold > 0 else "—"
         cex_str = f"{r.cex_hold_pct:.1f}% ({r.cex_delta_pct:+.1f}%)" if r.cex_hold_pct > 0 else "—"
-        vwap_str = format_price(r.cb_vwap) if r.cb_vwap > 0 else "—"
         price_str = format_price(r.cb_gecko_price) if r.cb_gecko_price > 0 else "—"
+        if r.cb_vwap > 0:
+            vwap_str = format_price(r.cb_vwap)
+            _cb_n = int(getattr(r, "cb_sample_n", 0) or 0)
+            _n_tag = f" (n={_cb_n})" if _cb_n > 0 else ""
+            cost_price_cell = f"{vwap_str} / {price_str}{_n_tag}"
+        else:
+            cost_price_cell = f"NOT_EVALUATED / {price_str}"
         
-        pnl_str = "中性"
         if r.cb_vwap > 0 and r.cb_gecko_price > 0:
             pnl_val = (r.cb_gecko_price - r.cb_vwap) / r.cb_vwap * 100.0
             pnl_str = f"{pnl_val:+.1f}%"
+        else:
+            pnl_str = "NOT_EVALUATED"
 
         desc = r.series_desc if r.series_desc else f"共振 {r.engine_hits} 引擎"
         if r.confidence_tier == "DENIED" or r.meta_verdict == "DIST":
@@ -256,8 +283,51 @@ def generate_report(
 
         tok_str = format_token_cell(r.token_symbol, r.chain)
         md_lines.append(
-            f"| **{rank}** | {tok_str} | **{r.meta_score:.2f}** | {tier_badge} | `{traj}` {std_str} | {vl_str} | {inst_str} | {cex_str} | {vwap_str} / {price_str} | {pnl_str} | {desc} |"
+            f"| **{rank}** | {tok_str} | **{r.meta_score:.2f}** | {tier_badge} | `{traj}` {std_str} | {vl_str} | {inst_str} | {cex_str} | {cost_price_cell} | {pnl_str} | {desc} |"
         )
+
+    # ── 新入池流水覆盖不足观察区 (INSUFFICIENT_FLOW_COVERAGE) ──
+    _low_cov_obs = [
+        r for r in _pool_all
+        if _is_low_cov(r) and (
+            getattr(r, "acc_count_latest", 0) >= 1
+            or getattr(r, "raw_master_signal", "")
+            or getattr(r, "raw_unified_signal", "")
+        )
+    ]
+    _seen_obs = set()
+    _dedup_obs = []
+    for _r in _low_cov_obs:
+        _ok = f"{_r.chain}:{_r.token_address.lower()}"
+        if _ok not in _seen_obs:
+            _seen_obs.add(_ok)
+            _dedup_obs.append(_r)
+    _dedup_obs.sort(key=lambda x: (getattr(x, "acc_count_latest", 0), float(getattr(x, "flow_coverage", 0.0))), reverse=True)
+    md_lines.extend([
+        "",
+        "### 🔍 新入池流水覆盖不足观察区 (INSUFFICIENT_FLOW_COVERAGE, flow_coverage < 50%)",
+        "",
+    ])
+    if _dedup_obs:
+        md_lines.extend([
+            "| 代币 | 链 | 真实流水覆盖率 | 当前吸筹户数 | 已拦截原始信号 | 状态说明 |",
+            "| :--- | :---: | :---: | :---: | :---: | :--- |",
+        ])
+        for _r in _dedup_obs:
+            _sigs = []
+            if getattr(_r, "raw_master_signal", ""):
+                _sigs.append(f"master:{_r.raw_master_signal}")
+            if getattr(_r, "raw_unified_signal", ""):
+                _sigs.append(f"unified:{_r.raw_unified_signal}")
+            _sig_str = ", ".join(_sigs) if _sigs else "局部吸筹"
+            _tok_obs = format_token_cell(_r.token_symbol, _r.chain)
+            _cov_pct = float(getattr(_r, "flow_coverage", 0.0)) * 100.0
+            _acc_n = int(getattr(_r, "acc_count_latest", 0))
+            md_lines.append(
+                f"| {_tok_obs} | {_r.chain} | {_cov_pct:.1f}% | {_acc_n} | `{_sig_str}` | `INSUFFICIENT_FLOW_COVERAGE` (未入正式ACC榜) |"
+            )
+    else:
+        md_lines.append("> 当前无流水覆盖率 < 50% 且含局部吸筹迹象的新入池标的。")
 
     # ── 第三屏：5 轮时序拟合矩阵 (代币列固定为 | **SYMBOL** |) ──
     md_lines.extend([

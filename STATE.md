@@ -1,17 +1,20 @@
 # AI-SUM 当前运行状态快照 (STATE)
 
-> 更新时间: 2026-12-24 14:02 CST | **每次重要变更或发版后直接覆盖更新本文件**。
+> 更新时间: 2026-12-27 02:00 CST | **每次重要变更或发版后直接覆盖更新本文件**。
 
-## 1. 代码基线与双端节点水位
-- **`VPS-B` (`13.140.249.133`, 中短期开发)**: `dev@0280b8e`（运行 `/opt/AI-SUM` 与 5 项 crontab，含 `25 */2 * * *` `--fast-deriv --source cron`）。
-- **`VPS-C` (`154.51.60.56`, 长期运行核心)**: 受 `/opt/scripts/vpsc_independent.lock` 保护，零触碰；**`VPS-A`** 永久弃用。
+## 1. 代码基线与节点水位
+- **`VPS-B` (`13.140.249.133`, 中短期开发)**: `dev` 最新部署（运行 `/opt/AI-SUM` 与 5 项 crontab）。
+- **`VPS-C` (`154.51.60.56`, 长期运行核心)**: 受 `/opt/scripts/vpsc_independent.lock` 保护，本次未触碰；**`VPS-A`** 永久弃用。
 
-## 2. 2026-12-24 P0-5 + P1-4 整改 (`0280b8e`, 叠加 `64a7133`/`1a019e9`)
-- **P1-4 (`0280b8e`)**:
-  - `alpha_oi_scan/oi_dex_weight_calibrator.py` 与 `alpha_oi_scan/leverage_crash_radar.py`: 建表 DDL 移除 `DEFAULT CURRENT_TIMESTAMP`（改 `DEFAULT ''`），`INSERT` 显式写入北京时间 (UTC+8)；固化 `dex_dist_flag` 负 ICIR 归零与 `dist_resonance_active` 仅用 `horizon_hours=24` 口径注释。
-  - **门禁**: `compileall` OK；10 组主回归 + Panel D + P0 + P1 `29/29 OK`；独立进程 `test_opus_distribution.py` `3/3 OK`；线上验证 `cal._bj_now_str()` 与北京时间误差 `0s`。
-- **既有 P0-5 基线 (`64a7133`)**: `meta-verdict/pump_detector.py` 消除 `LOWER(token_address)` 全表扫描 7.7GB `bubblemap_holders` 并补 `as_of <= scan_time`（`EQP` 走 `COVERING INDEX idx_bm_token_time`，单币实测 `19.8~115.9ms`）。
+## 2. 2026-12-27 P0+P1 报告去失真与覆盖率门禁整改
+- **P0-B 全链路新池流水覆盖率门禁 (`coverage_helper.py`, `master-scan`, `unified-scan`, `meta-verdict`)**:
+  - 源头计算真实用户流水覆盖率 `flow_coverage`（`buy_amt_usd > 0` 占比）；当 `< 0.50`（处于老池 `[0.682, 1.0]` 与新池 `[0.004, 0.366]` 零重叠隔离带）或 `DIAMOND` `acc_cnt < 8` 时，在 `master-scan`、`unified-scan`、`meta-verdict` 同步拦截正向 `DIAMOND/RED/ACC` 加分，单独归入报告「新入池流水覆盖不足观察区 (`INSUFFICIENT_FLOW_COVERAGE`)」，并清理 `watchlist` 18 条低覆盖新币假 `ACTIVE` 记录。
+- **P0-C & P1-A/B/C/D 报告如实标注、取批修复与毒化收口**:
+  - `report_generator.py`: 动态展示在线引擎数（`4/5 引擎在线, cost-basis 停用, C2 均价补位`），第二屏均价列标注样本量 `(n=k)` 或 `NOT_EVALUATED`；`pump_detector.py` `underwater_ratio` 改 `None -> NOT_EVALUATED` 且 `control_level` 改序数映射；`cex_dex_coordination` 显式输出 `NOT_EVALUATED`；
+  - `dex_penetration_analyzer.py`: 废除随机 hex `MAX(batch_id)`，优先读 `bm_schedule_config.last_completed_task_id` 并补 `(chain, token_address)` 与假巨池过滤；
+  - 全仓 12+ 处补齐 `gecko_gate_reason NOT LIKE '%s3_blocked=1%'` 过滤，清理 `snapshot_diff_cache` 765 行 `12-19` 污染缓存；`position_handover` 移除 `buy_amt_usd (qty)` 充当 USD 成本；`history_report`/`weekly_report` 对 `cost_basis_snapshots` 加北京时间 `48h` 新鲜度门禁。
+- **门禁与 5 批次回测 `Diff Audit`**: `compileall` OK；主回归+专项 `37/37 OK` + 新增 `6/6 OK` + 独立进程 `test_opus_distribution` `3/3 OK`；`12-24~12-26` 连续 5 批次（`1,130` 样本点）回测确认老 185 池真 `ACC`（`PHAROS/4/WLFI/CAP/AGT`）零误伤，11 个无基线新池假 `ACC` 100% 移入观察区。
 
 ## 3. 下一会话交接 (Next Handoff)
-- 核验下轮 `25 */2 * * *` `--fast-deriv` 自动写入 `oi_dex_weight_calibration.created_at` 与 `oi_trajectory_snapshots.created_at` 均为 UTC+8，且全量 `meta-verdict` 中 `pump_detector` 由 `2141s` 回归 `< 30s`；
-- `VPS-C`/`master` 维持未同步状态，须人工审批 PR 后方可执行 `git pull --ff-only`。
+- 核验下轮 `03:00` / `19:00` 定时流水线报告观察区与 `dex_penetration` 最新批次对齐；
+- 待 `2027-01-09` 新 48h 墙钟与 Hop-2 口径满 14 天样本后，结合前向收益重标定派发阈值与 `hop2_score` 权重，并随上游新 41 池基线回填自动解锁观察区标的。

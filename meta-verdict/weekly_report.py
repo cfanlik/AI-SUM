@@ -267,22 +267,40 @@ def w7_lifecycle(sumdb, start, end):
 def w8_risk(sumdb, srcdb, start, end):
     lines = ["## ⚠️ W8: 风险早期预警\n"]
     lines.append("> 多维交叉: 留存↓ + 成本倒挂 + 量缩 + 连降 → 风险评分\n")
-    acc = sumdb.execute("SELECT DISTINCT token_symbol, token_address FROM meta_snapshots WHERE meta_verdict='ACC' AND scan_time BETWEEN ? AND ?", (start, end)).fetchall()
+    import sys as _sys
+    from pathlib import Path as _Path
+    _rr = str(_Path(__file__).resolve().parent.parent)
+    if _rr not in _sys.path: _sys.path.insert(0, _rr)
+    from coverage_helper import bj_cutoff_str as _bj_cutoff, table_has_column as _thc
+    cutoff_48h = _bj_cutoff(48.0)
+    cb_has_key = _thc(sumdb, "cost_basis_snapshots", "chain") and _thc(sumdb, "cost_basis_snapshots", "token_address")
+    gk_has_chain = _thc(srcdb, "gecko_market_data", "chain")
+    ms_has_chain = _thc(sumdb, "meta_snapshots", "chain")
+    if ms_has_chain:
+        acc = sumdb.execute("SELECT DISTINCT chain, token_symbol, token_address FROM meta_snapshots WHERE meta_verdict='ACC' AND scan_time BETWEEN ? AND ?", (start, end)).fetchall()
+    else:
+        acc = sumdb.execute("SELECT DISTINCT '' AS chain, token_symbol, token_address FROM meta_snapshots WHERE meta_verdict='ACC' AND scan_time BETWEEN ? AND ?", (start, end)).fetchall()
     alerts = []
     for t in acc:
-        sym, addr = t["token_symbol"], t["token_address"]
+        ch, sym, addr = t["chain"], t["token_symbol"], t["token_address"]
         risk = 0
         details = []
         # 留存
         hist = sumdb.execute("SELECT retention_7d FROM token_history WHERE token_symbol=? ORDER BY computed_date DESC LIMIT 1", (sym,)).fetchone()
         if hist and hist["retention_7d"] is not None and hist["retention_7d"] < 70:
             risk += 2; details.append(f"留存{hist['retention_7d']:.0f}%")
-        # 成本倒挂
-        cb = sumdb.execute("SELECT cost_cv, dist_pct FROM cost_basis_snapshots WHERE token_symbol=? ORDER BY scan_time DESC LIMIT 1", (sym,)).fetchone()
+        # 成本倒挂（北京时间 48h 新鲜度门禁 + 优先 (chain, token_address) 匹配）
+        if cb_has_key and ch and addr:
+            cb = sumdb.execute("SELECT cost_cv, dist_pct FROM cost_basis_snapshots WHERE chain=? AND token_address=? AND scan_time >= ? ORDER BY scan_time DESC LIMIT 1", (ch, addr, cutoff_48h)).fetchone()
+        else:
+            cb = sumdb.execute("SELECT cost_cv, dist_pct FROM cost_basis_snapshots WHERE token_symbol=? AND scan_time >= ? ORDER BY scan_time DESC LIMIT 1", (sym, cutoff_48h)).fetchone()
         if cb and cb["cost_cv"] is not None and cb["cost_cv"] > 0.5:
             risk += 1; details.append(f"CV={cb['cost_cv']:.2f}")
         # 量缩
-        gecko = srcdb.execute("SELECT volume_24h FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 1", (addr,)).fetchone()
+        if gk_has_chain and ch:
+            gecko = srcdb.execute("SELECT volume_24h FROM gecko_market_data WHERE chain=? AND token_address=? ORDER BY scan_time DESC LIMIT 1", (ch, addr)).fetchone()
+        else:
+            gecko = srcdb.execute("SELECT volume_24h FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 1", (addr,)).fetchone()
         if gecko and gecko["volume_24h"] is not None and gecko["volume_24h"] < 1000:
             risk += 2; details.append(f"量=${gecko['volume_24h']:.0f}")
         # meta 连降

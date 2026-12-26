@@ -283,13 +283,19 @@ class AccumulationTop10Analyzer:
         symbol = token["symbol"] or "UNKNOWN"
         latest_snapshot = token["bm_last_snapshot"]
         flags: List[str] = []
+        import sys as _sys
+        from pathlib import Path as _Path
+        _rr = str(_Path(__file__).resolve().parent.parent)
+        if _rr not in _sys.path: _sys.path.insert(0, _rr)
+        from coverage_helper import s3_valid_clause as _s3_valid_clause
+        _s3_sql = _s3_valid_clause(select_conn)
 
         best = select_conn.execute(
-            """
+            f"""
             SELECT snapshot_time, COUNT(DISTINCT wallet_address) AS acc_count
             FROM bubblemap_holders
             WHERE chain = ? AND token_address = ?
-              AND snapshot_time LIKE substr(?, 1, 10) || '%' AND is_accumulating = 1
+              AND snapshot_time LIKE substr(?, 1, 10) || '%' AND is_accumulating = 1{_s3_sql}
             GROUP BY snapshot_time
             ORDER BY acc_count DESC, snapshot_time DESC
             LIMIT 1
@@ -304,11 +310,11 @@ class AccumulationTop10Analyzer:
             wallets = [
                 row[0]
                 for row in select_conn.execute(
-                    """
+                    f"""
                     SELECT DISTINCT wallet_address
                     FROM bubblemap_holders
                     WHERE chain = ? AND token_address = ?
-                      AND snapshot_time = ? AND is_accumulating = 1
+                      AND snapshot_time = ? AND is_accumulating = 1{_s3_sql}
                     """,
                     (chain, address, best_snapshot_time),
                 )
@@ -332,7 +338,7 @@ class AccumulationTop10Analyzer:
                     FROM bubblemap_holders
                     WHERE chain = ? AND token_address = ?
                       AND snapshot_time >= ?
-                      AND wallet_address IN ({placeholders})
+                      AND wallet_address IN ({placeholders}){_s3_sql}
                 )
                 SELECT DATE(snapshot_time) AS day, SUM(hold_amount) AS holding_amount
                 FROM daily_deduped

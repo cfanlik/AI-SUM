@@ -125,6 +125,13 @@ def run_sync():
             batches = [(sync_start, now_utc.strftime('%Y-%m-%d %H:%M:%S'))]
 
         ts_cnt = tw_cnt = tp_cnt = 0
+        import sys as _sys
+        from pathlib import Path as _Path
+        _REPO_ROOT = str(_Path(__file__).resolve().parent.parent)
+        if _REPO_ROOT not in _sys.path:
+            _sys.path.insert(0, _REPO_ROOT)
+        from coverage_helper import s3_valid_clause as _s3_valid_clause
+        _s3_sql = _s3_valid_clause(src)
         total_active_tokens = set()
 
         for idx, (t_start, t_end) in enumerate(batches):
@@ -132,7 +139,7 @@ def run_sync():
             
             # 获取该时间段内有快照的代币地址
             active_tokens = [r[0] for r in src.execute(
-                "SELECT DISTINCT token_address FROM bubblemap_holders WHERE snapshot_time >= ? AND snapshot_time < ?",
+                f"SELECT DISTINCT token_address FROM bubblemap_holders WHERE snapshot_time >= ? AND snapshot_time < ?{_s3_sql}",
                 [t_start, t_end]).fetchall() if r[0]]
             
             if not active_tokens:
@@ -153,8 +160,8 @@ def run_sync():
                        SUM(CASE WHEN is_cex=1 OR is_dex=1 OR is_contract=1 THEN 1 ELSE 0 END) as sys_cnt,
                        SUM(CASE WHEN is_cex=0 AND is_dex=0 AND is_contract=0 THEN 1 ELSE 0 END) as nonsys
                 FROM bubblemap_holders
-                WHERE token_address IN ({ph}) AND snapshot_time >= ? AND snapshot_time < ?
-                GROUP BY token_address, snapshot_time
+                WHERE token_address IN ({ph}) AND snapshot_time >= ? AND snapshot_time < ?{_s3_sql}
+                GROUP BY chain, token_address, snapshot_time
             """, active_tokens + [t_start, t_end]).fetchall()
 
             sam_insert = [[r[0], r[1], r[2], symbol_map.get(r[1]), r[3], r[4], r[5], r[6], r[7]]

@@ -179,9 +179,15 @@ def generate_report():
             [chain, addr, snap_new]).fetchall()
         if not w_new_rows:
             src_conn = connect(SRC_DB, readonly=True)
+            import sys as _sys
+            from pathlib import Path as _Path
+            _rr = str(_Path(__file__).resolve().parent.parent)
+            if _rr not in _sys.path: _sys.path.insert(0, _rr)
+            from coverage_helper import s3_valid_clause as _s3_valid_clause
+            _s3_sql = _s3_valid_clause(src_conn)
             src_rows = src_conn.execute(
-                "SELECT chain, token_address, snapshot_time, wallet_address, is_accumulating, acc_score, is_cex, is_dex, is_contract FROM bubblemap_holders WHERE token_address=? AND snapshot_time=?",
-                [addr, snap_new]).fetchall()
+                f"SELECT chain, token_address, snapshot_time, wallet_address, is_accumulating, acc_score, is_cex, is_dex, is_contract FROM bubblemap_holders WHERE chain=? AND token_address=? AND snapshot_time=?{_s3_sql}",
+                [chain, addr, snap_new]).fetchall()
             src_conn.close()
             val_conn.executemany(
                 "INSERT OR REPLACE INTO snapshot_wallet_membership VALUES (?,?,?,?,?,?,?,?,?)",
@@ -196,9 +202,15 @@ def generate_report():
             [chain, addr, snap_old]).fetchall()
         if not w_old_rows:
             src_conn = connect(SRC_DB, readonly=True)
+            import sys as _sys
+            from pathlib import Path as _Path
+            _rr = str(_Path(__file__).resolve().parent.parent)
+            if _rr not in _sys.path: _sys.path.insert(0, _rr)
+            from coverage_helper import s3_valid_clause as _s3_valid_clause
+            _s3_sql = _s3_valid_clause(src_conn)
             src_rows = src_conn.execute(
-                "SELECT chain, token_address, snapshot_time, wallet_address, is_accumulating, acc_score, is_cex, is_dex, is_contract FROM bubblemap_holders WHERE token_address=? AND snapshot_time=?",
-                [addr, snap_old]).fetchall()
+                f"SELECT chain, token_address, snapshot_time, wallet_address, is_accumulating, acc_score, is_cex, is_dex, is_contract FROM bubblemap_holders WHERE chain=? AND token_address=? AND snapshot_time=?{_s3_sql}",
+                [chain, addr, snap_old]).fetchall()
             src_conn.close()
             val_conn.executemany(
                 "INSERT OR REPLACE INTO snapshot_wallet_membership VALUES (?,?,?,?,?,?,?,?,?)",

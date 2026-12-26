@@ -194,7 +194,7 @@ def run_full_scan(offline: bool = False) -> list[UnifiedResult]:
     print(f"\n  持久化完成: unified_results + daily_summary")
     # ── [P0.1] 持久化到 select-sum.db ──
     try:
-        import sys as _sys; _sys.path.insert(0, "/opt/AI-SUM")
+        if _AS_ROOT not in _sys.path: _sys.path.insert(0, _AS_ROOT)
         from persist_helper import save_unified; save_unified(results)
     except Exception as _e:
         print(f"  [persist] unified 保存失败: {_e}")

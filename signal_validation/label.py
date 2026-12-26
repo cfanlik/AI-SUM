@@ -150,17 +150,23 @@ def evaluate_single_asset_path(
             a_holders = loader.query_bubblemap_holders_union(chain, token_address, at_str)
             b_holders = loader.query_bubblemap_holders_union(chain, token_address, bt_str)
         else:
+            import sys as _sys
+            from pathlib import Path as _Path
+            _rr = str(_Path(__file__).resolve().parent.parent)
+            if _rr not in _sys.path: _sys.path.insert(0, _rr)
+            from coverage_helper import s3_valid_clause as _s3_valid_clause
             conn = sqlite3.connect(f'file:{select_db_path}?mode=ro', uri=True)
             conn.row_factory = sqlite3.Row
+            _s3_sql = _s3_valid_clause(conn)
             c = conn.cursor()
-            a_holders = c.execute('''
+            a_holders = c.execute(f'''
                 SELECT snapshot_time, hold_percentage FROM bubblemap_holders
-                WHERE chain=? AND token_address=? AND snapshot_time<=?
+                WHERE chain=? AND token_address=? AND snapshot_time<=?{_s3_sql}
                 ORDER BY snapshot_time DESC LIMIT 40
             ''', (chain, token_address, at_str)).fetchall()
-            b_holders = c.execute('''
+            b_holders = c.execute(f'''
                 SELECT snapshot_time, hold_percentage FROM bubblemap_holders
-                WHERE chain=? AND token_address=? AND snapshot_time<=?
+                WHERE chain=? AND token_address=? AND snapshot_time<=?{_s3_sql}
                 ORDER BY snapshot_time DESC LIMIT 40
             ''', (chain, token_address, bt_str)).fetchall()
             conn.close()

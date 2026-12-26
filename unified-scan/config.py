@@ -49,6 +49,8 @@ Path(SUM_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 # G1: DEX 质量门控
 # ════════════════════════════════════════════════════════════
 MIN_SIGNAL_DEX_PCT: float = float(os.environ.get("MIN_SIGNAL_DEX_PCT", "10.0"))
+MIN_FLOW_COVERAGE: float = float(os.environ.get("MIN_FLOW_COVERAGE", "0.50"))
+MIN_DIAMOND_ACC_COUNT: int = int(os.environ.get("MIN_DIAMOND_ACC_COUNT", "8"))
 
 # ════════════════════════════════════════════════════════════
 # A1: 钻石绞杀阈值
