@@ -15,6 +15,12 @@ import sqlite3
 import logging
 from typing import Dict, List, Any
 
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in _sys.path:
+    _sys.path.insert(0, _REPO_ROOT)
+from coverage_helper import s3_valid_clause as _s3_valid_clause, table_has_column as _table_has_column
 logger = logging.getLogger("meta-verdict.hop2_whale")
 
 
@@ -39,6 +45,13 @@ def scan_hop2_whales(
         return result
 
     cursor = src_conn.cursor()
+    try:
+        _bh_cols = {r[1] for r in cursor.execute("PRAGMA table_info(bubblemap_holders)").fetchall()}
+    except Exception:
+        _bh_cols = set()
+    _sn_sql = " AND COALESCE(is_supernode, 0) = 0" if "is_supernode" in _bh_cols else ""
+    _s3_sql = _s3_valid_clause(src_conn)
+    _gk_has_chain = _table_has_column(src_conn, "gecko_market_data", "chain")
 
     for t in tokens:
         chain = t.get("chain", "")
@@ -48,10 +61,16 @@ def scan_hop2_whales(
 
         # 1. 查询该代币最新价格
         try:
-            p_row = cursor.execute(
-                "SELECT price_usd FROM gecko_market_data WHERE token_address = ? AND price_usd > 0 ORDER BY scan_time DESC LIMIT 1",
-                (addr,)
-            ).fetchone()
+            if _gk_has_chain:
+                p_row = cursor.execute(
+                    "SELECT price_usd FROM gecko_market_data WHERE chain = ? AND token_address = ? AND price_usd > 0 ORDER BY scan_time DESC LIMIT 1",
+                    (chain, addr)
+                ).fetchone()
+            else:
+                p_row = cursor.execute(
+                    "SELECT price_usd FROM gecko_market_data WHERE token_address = ? AND price_usd > 0 ORDER BY scan_time DESC LIMIT 1",
+                    (addr,)
+                ).fetchone()
             price_usd = float(p_row[0]) if p_row and p_row[0] is not None else 0.0
         except Exception:
             price_usd = 0.0
@@ -59,7 +78,7 @@ def scan_hop2_whales(
         # 2. 查询最新快照时间
         try:
             snap_row = cursor.execute(
-                "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE chain = ? AND token_address = ?",
+                f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE chain = ? AND token_address = ?{_s3_sql}",
                 (chain, addr)
             ).fetchone()
             latest_snap = snap_row[0] if snap_row else None
@@ -72,13 +91,13 @@ def scan_hop2_whales(
 
         # 3. 物理查询最新快照中二跳推断大户 (dex_ratio_hop2 >= 0.5 且 非CEX 非合约)
         try:
-            h_rows = cursor.execute("""
+            h_rows = cursor.execute(f"""
                 SELECT rank, wallet_address, hold_amount, hold_percentage, buy_amt_usd,
                        dex_ratio, dex_ratio_hop2,
                        acc_score, is_accumulating
                 FROM bubblemap_holders
                 WHERE chain = ? AND token_address = ? AND snapshot_time = ?
-                  AND is_cex = 0 AND is_contract = 0
+                  AND is_cex = 0 AND is_contract = 0{_sn_sql}{_s3_sql}
                   AND (dex_ratio_hop2 IS NOT NULL AND dex_ratio_hop2 >= 0.5)
                 ORDER BY hold_percentage DESC
             """, (chain, addr, latest_snap)).fetchall()

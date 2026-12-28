@@ -20,6 +20,13 @@ A1: 钻石绞杀检测
 条件: institutional_hold_v8 ≥ 85% AND dex_verified_pct ≥ 85%
 """
 from __future__ import annotations
+import os
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = str(_Path(__file__).resolve().parent.parent.parent)
+if _REPO_ROOT not in _sys.path:
+    _sys.path.insert(0, _REPO_ROOT)
+from coverage_helper import compute_flow_coverage, has_flow_field
 import config
 
 
@@ -30,7 +37,8 @@ def check_diamond(holders: list[dict]) -> dict:
     """
     if not holders:
         return {"triggered": False, "institutional_hold": 0, "dex_verified_pct": 0,
-                "hidden_whale_count": 0, "acc_count": 0}
+                "hidden_whale_count": 0, "acc_count": 0,
+                "flow_coverage": 0.0, "sample_gate": "INSUFFICIENT_FLOW_COVERAGE"}
 
     # ── 机构控盘率 ──
     infra_hold = 0.0
@@ -82,10 +90,24 @@ def check_diamond(holders: list[dict]) -> dict:
 
         dex_verified_pct = round(verified / acc_count * 100, 1)
 
-    triggered = (
-        institutional_hold >= config.DIAMOND_INST_THRESHOLD
-        and dex_verified_pct >= config.DIAMOND_DEX_THRESHOLD
-    )
+    flow_coverage = compute_flow_coverage(holders)
+    _has_ff = has_flow_field(holders)
+    min_cov = float(getattr(config, "MIN_FLOW_COVERAGE", 0.50))
+    min_acc = int(getattr(config, "MIN_DIAMOND_ACC_COUNT", 8))
+    enforce_acc = _has_ff or os.getenv("ENFORCE_DIAMOND_ACC_GATE", "0") == "1"
+
+    if flow_coverage < min_cov:
+        triggered = False
+        sample_gate = "INSUFFICIENT_FLOW_COVERAGE"
+    elif enforce_acc and acc_count < min_acc:
+        triggered = False
+        sample_gate = "INSUFFICIENT_ACC_SAMPLE"
+    else:
+        sample_gate = "PASS"
+        triggered = (
+            institutional_hold >= config.DIAMOND_INST_THRESHOLD
+            and dex_verified_pct >= config.DIAMOND_DEX_THRESHOLD
+        )
 
     return {
         "triggered": triggered,
@@ -93,4 +115,6 @@ def check_diamond(holders: list[dict]) -> dict:
         "dex_verified_pct": dex_verified_pct,
         "hidden_whale_count": hidden_whales,
         "acc_count": acc_count,
+        "flow_coverage": flow_coverage,
+        "sample_gate": sample_gate,
     }

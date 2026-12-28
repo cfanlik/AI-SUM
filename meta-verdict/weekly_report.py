@@ -5,8 +5,18 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from collections import defaultdict
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_MV_DIR = os.path.dirname(os.path.abspath(__file__))
+_AS_DIR = os.path.dirname(_MV_DIR)
+for _p in (_MV_DIR, _AS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from futures_helper import get_full_futures_scan_time
 import market_context
+from gecko_price_resolver import (
+    get_gecko_window_bounds,
+    query_gecko_price_in_window,
+    resolve_archived_entry_from_history,
+)
 
 SRC_DB = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
 SUM_DB = os.environ.get("SUM_DB_PATH", "/opt/AI-SUM/select-sum.db")
@@ -137,14 +147,26 @@ def w4_portfolio(sumdb, srcdb, start, end):
     if not rows:
         lines.append("> 无 ACC 信号\n")
         return "\n".join(lines)
+    gecko_min_t, _ = get_gecko_window_bounds(srcdb)
     positions = []
+    skipped_truncated = 0
     for r in rows:
         sym, addr = r["token_symbol"], r["token_address"]
-        entry_p = srcdb.execute("SELECT price_usd FROM gecko_market_data WHERE token_address=? AND scan_time>=? ORDER BY scan_time LIMIT 1", (addr, r["first_signal"])).fetchone()
-        exit_p = srcdb.execute("SELECT price_usd FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 1", (addr,)).fetchone()
-        if not entry_p or not exit_p or entry_p["price_usd"] <= 0: continue
-        ret = (exit_p["price_usd"] - entry_p["price_usd"]) / entry_p["price_usd"] * 100
-        positions.append({"sym": sym, "entry": entry_p["price_usd"], "exit": exit_p["price_usd"], "ret": ret})
+        sig_raw = (r["first_signal"] or "")[:19].replace("T", " ").split("+")[0]
+        try:
+            sd = datetime.strptime(sig_raw, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            continue
+        entry_val = query_gecko_price_in_window(srcdb, addr, sd, hours_before=24, hours_after=48)
+        if entry_val is None:
+            arch = resolve_archived_entry_from_history(sumdb, addr, sym, gecko_min_t)
+            entry_val = arch["entry"] if arch else None
+        exit_p = srcdb.execute("SELECT price_usd FROM gecko_market_data WHERE token_address=? AND price_usd>0 ORDER BY scan_time DESC LIMIT 1", (addr,)).fetchone()
+        if not entry_val or entry_val <= 0 or not exit_p or exit_p["price_usd"] <= 0:
+            skipped_truncated += 1
+            continue
+        ret = (exit_p["price_usd"] - entry_val) / entry_val * 100
+        positions.append({"sym": sym, "entry": entry_val, "exit": exit_p["price_usd"], "ret": ret})
     if not positions:
         lines.append("> 无有效持仓\n")
         return "\n".join(lines)
@@ -152,7 +174,7 @@ def w4_portfolio(sumdb, srcdb, start, end):
     port_ret = sum(p["ret"] for p in positions) / n
     win = sum(1 for p in positions if p["ret"] > 0)
     mdd = min(p["ret"] for p in positions)
-    lines.append(f"- 持仓数: **{n}** | 等权周收益: **{port_ret:+.1f}%** | 胜率: **{win/n*100:.0f}%** | 最差单币: **{mdd:+.1f}%**\n")
+    lines.append(f"- 持仓数: **{n}** (缺历史行情跳过 {skipped_truncated}) | 等权周收益: **{port_ret:+.1f}%** | 胜率: **{win/n*100:.0f}%** | 最差单币: **{mdd:+.1f}%**\n")
     # BTC 对比
     btc_p = srcdb.execute("SELECT price_usd FROM gecko_market_data WHERE LOWER(token_address) LIKE '%btc%' ORDER BY scan_time DESC LIMIT 1").fetchone()
     lines.append("| 代币 | 入场价 | 当前价 | 收益 |")
@@ -166,12 +188,14 @@ def w5_divergence(sumdb, srcdb, start, end):
     lines = ["## ⚔️ W5: 合约-现货分歧\n"]
     meta_rows = sumdb.execute("SELECT DISTINCT token_symbol, meta_verdict FROM meta_snapshots WHERE scan_time BETWEEN ? AND ?", (start, end)).fetchall()
     meta_map = {r["token_symbol"]: r["meta_verdict"] for r in meta_rows}
+    latest_ft = get_full_futures_scan_time(srcdb, "futures_snapshots", order="DESC")
+    earliest_ft = get_full_futures_scan_time(srcdb, "futures_snapshots", order="ASC")
     futures = srcdb.execute("""SELECT f1.symbol, f1.oi_value_usd as oi_now, f1.funding_rate, f1.long_short_ratio,
         f2.oi_value_usd as oi_old
         FROM futures_snapshots f1
-        LEFT JOIN futures_snapshots f2 ON f1.symbol=f2.symbol AND f2.scan_time=(SELECT MIN(scan_time) FROM futures_snapshots)
-        WHERE f1.scan_time=(SELECT MAX(scan_time) FROM futures_snapshots)
-        AND f1.oi_value_usd > 500000""").fetchall()
+        LEFT JOIN futures_snapshots f2 ON f1.symbol=f2.symbol AND f2.scan_time=?
+        WHERE f1.scan_time=?
+        AND f1.oi_value_usd > 500000""", (earliest_ft or "", latest_ft)).fetchall() if latest_ft else []
     if not futures:
         lines.append("> 合约数据不足\n")
         return "\n".join(lines)
@@ -243,22 +267,40 @@ def w7_lifecycle(sumdb, start, end):
 def w8_risk(sumdb, srcdb, start, end):
     lines = ["## ⚠️ W8: 风险早期预警\n"]
     lines.append("> 多维交叉: 留存↓ + 成本倒挂 + 量缩 + 连降 → 风险评分\n")
-    acc = sumdb.execute("SELECT DISTINCT token_symbol, token_address FROM meta_snapshots WHERE meta_verdict='ACC' AND scan_time BETWEEN ? AND ?", (start, end)).fetchall()
+    import sys as _sys
+    from pathlib import Path as _Path
+    _rr = str(_Path(__file__).resolve().parent.parent)
+    if _rr not in _sys.path: _sys.path.insert(0, _rr)
+    from coverage_helper import bj_cutoff_str as _bj_cutoff, table_has_column as _thc
+    cutoff_48h = _bj_cutoff(48.0)
+    cb_has_key = _thc(sumdb, "cost_basis_snapshots", "chain") and _thc(sumdb, "cost_basis_snapshots", "token_address")
+    gk_has_chain = _thc(srcdb, "gecko_market_data", "chain")
+    ms_has_chain = _thc(sumdb, "meta_snapshots", "chain")
+    if ms_has_chain:
+        acc = sumdb.execute("SELECT DISTINCT chain, token_symbol, token_address FROM meta_snapshots WHERE meta_verdict='ACC' AND scan_time BETWEEN ? AND ?", (start, end)).fetchall()
+    else:
+        acc = sumdb.execute("SELECT DISTINCT '' AS chain, token_symbol, token_address FROM meta_snapshots WHERE meta_verdict='ACC' AND scan_time BETWEEN ? AND ?", (start, end)).fetchall()
     alerts = []
     for t in acc:
-        sym, addr = t["token_symbol"], t["token_address"]
+        ch, sym, addr = t["chain"], t["token_symbol"], t["token_address"]
         risk = 0
         details = []
         # 留存
         hist = sumdb.execute("SELECT retention_7d FROM token_history WHERE token_symbol=? ORDER BY computed_date DESC LIMIT 1", (sym,)).fetchone()
         if hist and hist["retention_7d"] is not None and hist["retention_7d"] < 70:
             risk += 2; details.append(f"留存{hist['retention_7d']:.0f}%")
-        # 成本倒挂
-        cb = sumdb.execute("SELECT cost_cv, dist_pct FROM cost_basis_snapshots WHERE token_symbol=? ORDER BY scan_time DESC LIMIT 1", (sym,)).fetchone()
+        # 成本倒挂（北京时间 48h 新鲜度门禁 + 优先 (chain, token_address) 匹配）
+        if cb_has_key and ch and addr:
+            cb = sumdb.execute("SELECT cost_cv, dist_pct FROM cost_basis_snapshots WHERE chain=? AND token_address=? AND scan_time >= ? ORDER BY scan_time DESC LIMIT 1", (ch, addr, cutoff_48h)).fetchone()
+        else:
+            cb = sumdb.execute("SELECT cost_cv, dist_pct FROM cost_basis_snapshots WHERE token_symbol=? AND scan_time >= ? ORDER BY scan_time DESC LIMIT 1", (sym, cutoff_48h)).fetchone()
         if cb and cb["cost_cv"] is not None and cb["cost_cv"] > 0.5:
             risk += 1; details.append(f"CV={cb['cost_cv']:.2f}")
         # 量缩
-        gecko = srcdb.execute("SELECT volume_24h FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 1", (addr,)).fetchone()
+        if gk_has_chain and ch:
+            gecko = srcdb.execute("SELECT volume_24h FROM gecko_market_data WHERE chain=? AND token_address=? ORDER BY scan_time DESC LIMIT 1", (ch, addr)).fetchone()
+        else:
+            gecko = srcdb.execute("SELECT volume_24h FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 1", (addr,)).fetchone()
         if gecko and gecko["volume_24h"] is not None and gecko["volume_24h"] < 1000:
             risk += 2; details.append(f"量=${gecko['volume_24h']:.0f}")
         # meta 连降

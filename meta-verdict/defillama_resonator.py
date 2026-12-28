@@ -11,9 +11,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 # 路径定义
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SUM_DB_PATH = os.path.join(PROJECT_ROOT, "select-sum.db")
+SUM_DB_PATH = os.environ.get("SUM_DB_PATH", os.path.join(PROJECT_ROOT, "select-sum.db"))
 # 关联 select-coin 数据库
-SRC_DB_PATH = os.path.join(os.path.dirname(PROJECT_ROOT), "select-coin", "data", "select.db")
+SRC_DB_PATH = os.environ.get("SRC_DB_PATH", os.path.join(os.path.dirname(PROJECT_ROOT), "select-coin", "data", "select.db"))
 
 def get_connection(db_path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=60.0)
@@ -87,6 +87,18 @@ def run_resonator(scan_time: str = None):
         "SELECT * FROM meta_snapshots WHERE scan_time = ?", [scan_time]
     ).fetchall()
     
+    has_defillama_rows = False
+    try:
+        tbl_ok = conn_src.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='defillama_metrics'"
+        ).fetchone()
+        if tbl_ok:
+            has_defillama_rows = bool(
+                conn_src.execute("SELECT EXISTS(SELECT 1 FROM defillama_metrics)").fetchone()[0]
+            )
+    except sqlite3.Error:
+        has_defillama_rows = False
+
     updated_cnt = 0
     
     for meta in meta_rows:
@@ -144,13 +156,19 @@ def run_resonator(scan_time: str = None):
         token_address = addr_row["token_address"]
         chain = addr_row["chain"]
         
-        # 2. 读取 DefiLlama 最新指标
-        metrics_row = conn_src.execute(
-            """SELECT * FROM defillama_metrics 
-               WHERE chain = ? AND contract_address = ? 
-               ORDER BY scan_time DESC LIMIT 1""",
-            [chain, token_address.lower()]
-        ).fetchone()
+        # 2. 读取 DefiLlama 最新指标 (空表或缺失表健壮降级为 None)
+        if has_defillama_rows:
+            try:
+                metrics_row = conn_src.execute(
+                    """SELECT * FROM defillama_metrics 
+                       WHERE chain = ? AND contract_address = ? 
+                       ORDER BY scan_time DESC LIMIT 1""",
+                    [chain, token_address.lower()]
+                ).fetchone()
+            except sqlite3.Error:
+                metrics_row = None
+        else:
+            metrics_row = None
         
         # 3. 读取 Gecko 最新指标
         gecko_row = conn_src.execute(

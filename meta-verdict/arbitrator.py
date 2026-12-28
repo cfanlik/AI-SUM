@@ -107,6 +107,15 @@ class MetaResult:
     acc_count_latest:   int = 0                 # 最新吸筹地址数量
     consec_acc:         int = 0                 # 真实连续 ACC 轮次
 
+    # P0-B / P0-C 透传字段
+    flow_coverage:      float = 1.0
+    coverage_gate:      str = "PASS"
+    cb_sample_n:        int = 0
+    cb_source:          str = "none"
+    cb_engine_online:   bool = False
+    raw_master_signal:  str = ""
+    raw_unified_signal: str = ""
+
 
 # ── 全局 CEX 资金流缓存与 Watchdog 熔断机制 ──
 _cex_flow_cache = None
@@ -333,6 +342,13 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         institutional_hold=t.institutional_hold,
         top10_hold=t.top10_hold,
         lp_locked_ratio=t.lp_locked_ratio,
+        flow_coverage=float(getattr(t, "flow_coverage", 1.0)),
+        coverage_gate=getattr(t, "coverage_gate", "PASS"),
+        cb_sample_n=int(getattr(t, "cb_sample_n", 0)),
+        cb_source=getattr(t, "cb_source", "none"),
+        cb_engine_online=bool(getattr(t, "cb_engine_online", False)),
+        raw_master_signal=getattr(t, "raw_master_signal", "") or t.master_signal,
+        raw_unified_signal=getattr(t, "raw_unified_signal", "") or t.unified_signal,
     )
 
     # 1. 计算各引擎贡献分 (依据 config 权重)
@@ -407,6 +423,20 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         res.sybil_pattern = "HOP2_PENETRATION"
     else:
         res.sybil_pattern = "REGULAR"
+
+    # 1.9 P0-B 双重门禁: 低流水覆盖率 (< MIN_FLOW_COVERAGE) 拦截正向吸筹加分
+    _min_cov = float(os.getenv("MIN_FLOW_COVERAGE", "0.50"))
+    _low_cov = res.flow_coverage < _min_cov or res.coverage_gate == "INSUFFICIENT_FLOW_COVERAGE"
+    if _low_cov:
+        res.coverage_gate = "INSUFFICIENT_FLOW_COVERAGE"
+        if res.master_score > 0:
+            res.master_score = 0.0
+            res.master_signal = ""
+        if res.unified_score > 0:
+            res.unified_score = 0.0
+            res.unified_signal = ""
+        res.hop2_score = 0.0
+        res.fresh_wallet_score = 0.0
 
     # 2. 汇总基础总分
     raw_total = res.master_score + res.opus_score + res.unified_score + res.whale_score + res.cb_score + res.hop2_score + res.fresh_wallet_score
@@ -510,6 +540,11 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         res.stage = "DISTRIBUTING"
         res.lifecycle_status = "DECAY_BREAKDOWN"
         res.fit_action_guide = "一票否决阻断 / 严禁抄底"
+    elif _low_cov and res.meta_score >= 3.0 and not is_force_dist:
+        res.meta_verdict = "INSUFFICIENT_FLOW_COVERAGE"
+        res.stage = "WATCHLIST"
+        res.lifecycle_status = "INSUFFICIENT_FLOW_COVERAGE"
+        res.fit_action_guide = "新入池流水覆盖不足(<50%)，仅作观察等待补齐基线"
     elif res.meta_score >= 3.0 and not is_force_dist:
         res.meta_verdict = "ACC"
         res.stage = "ACCUMULATING"
@@ -521,7 +556,7 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         res.stage = "WATCHLIST" if res.engine_hits >= 1 else "NEUTRAL"
 
     # 4. 拟合生命周期状态判定与纠偏（纯特征驱动，彻底移除代币白/黑名单特权）
-    if res.meta_score >= 7.0 and res.cex_flow_status in ("OUTFLOW_ACC", "NEUTRAL"):
+    if (not _low_cov) and res.meta_score >= 7.0 and res.cex_flow_status in ("OUTFLOW_ACC", "NEUTRAL"):
         if not is_breakdown and (t.price_now_ret is None or t.price_now_ret > -15.0):
             res.lifecycle_status = "ULTRA_ACC"
             res.fit_action_guide = "现货分批建仓 / 中长线持有"
@@ -564,12 +599,15 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     prev_consec = get_prev_consec_acc(conn, t.chain, t.token_address)
     res.consec_acc = prev_consec + 1 if res.meta_verdict == "ACC" else 0
     res.series_std = float(getattr(t, "series_std", 0.0) or 0.0)
-    res.confidence_tier = determine_confidence_tier(
-        t, res.meta_score, res.engine_hits, res.consec_acc,
-        lifecycle_status=res.lifecycle_status,
-        cex_flow_status=res.cex_flow_status,
-        price_ret=t.price_now_ret
-    )
+    if _low_cov and res.meta_verdict != "DIST":
+        res.confidence_tier = "L3-Watch"
+    else:
+        res.confidence_tier = determine_confidence_tier(
+            t, res.meta_score, res.engine_hits, res.consec_acc,
+            lifecycle_status=res.lifecycle_status,
+            cex_flow_status=res.cex_flow_status,
+            price_ret=t.price_now_ret
+        )
 
     # 校准分初值赋值
     if res.lifecycle_status == "ULTRA_ACC":

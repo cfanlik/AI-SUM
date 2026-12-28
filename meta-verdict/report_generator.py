@@ -97,16 +97,38 @@ def generate_report(
     all_arbitrated: list[MetaResult] = None,
     screen7_data: list[dict] = None,
     screen8_data: list[dict] | dict = None,
+    output_dir: str | Path | None = None,
+    write_files: bool = True,
 ) -> str:
     """终端 + MD 双输出 (四屏标准决策驾驶舱)"""
 
-    all_ranked = acc_list + [r for r in dist_list if r not in acc_list]
+    # P0-B: 正式第一屏 / 第二屏 ACC 榜仅纳入 flow_coverage >= 0.50 的成熟标的
+    _min_cov_rg = float(os.getenv("MIN_FLOW_COVERAGE", "0.50"))
+    def _is_low_cov(x) -> bool:
+        return (
+            getattr(x, "coverage_gate", "PASS") == "INSUFFICIENT_FLOW_COVERAGE"
+            or float(getattr(x, "flow_coverage", 1.0)) < _min_cov_rg
+        )
+    mature_acc_list = [r for r in acc_list if not _is_low_cov(r)]
+    all_ranked = mature_acc_list + [r for r in dist_list if r not in mature_acc_list]
     all_ranked.sort(key=lambda x: x.meta_score, reverse=True)
+
+    # P0-C: 动态计算在线引擎状态（4/5 vs 5/5）
+    _cb_online = False
+    if health:
+        for _h in health:
+            if _h.get("engine") in ("cost_basis", "cost-basis") and _h.get("status") == "✅":
+                _cb_online = True
+                break
+    _pool_all = all_arbitrated if all_arbitrated else (acc_list + dist_list)
+    if not _cb_online and _pool_all:
+        _cb_online = any(bool(getattr(x, "cb_engine_online", False)) for x in _pool_all)
+    _engine_status_str = "🏥 5/5 引擎在线" if _cb_online else "🏥 4/5 引擎在线 (cost-basis 停用, C2 均价补位)"
 
     # ── 1. 终端概览 ──
     print(f"\n{'='*80}")
     print(f"🔮 Meta-Verdict 决策总控驾驶舱 (Master Cockpit) | {scan_time}")
-    print(f"   有效评估: {all_count} | 🎯 吸筹共振: {len(acc_list)} | 💀 出货派发: {len(dist_list)}")
+    print(f"   有效评估: {all_count} | 🎯 吸筹共振: {len(mature_acc_list)} | 💀 出货派发: {len(dist_list)}")
     print(f"{'='*80}")
 
     # ── 2. 分类红绿灯标的 ──
@@ -128,7 +150,7 @@ def generate_report(
     md_lines = [
         f"# 🔮 Meta-Verdict 全局决策总控驾驶舱 (Master Cockpit) — {scan_time}",
         f"",
-        f"> **全局概览**: 纳入评估代币 `{all_count}` 个 | 🎯 吸筹共振 `{len(acc_list)}` 个 | 💀 派发出货 `{len(dist_list)}` 个 | 🌊 稳定币潮汐 `{tide_str}` | 🏥 5 引擎全部在线",
+        f"> **全局概览**: 纳入评估代币 `{all_count}` 个 | 🎯 吸筹共振 `{len(mature_acc_list)}` 个 | 💀 派发出货 `{len(dist_list)}` 个 | 🌊 稳定币潮汐 `{tide_str}` | {_engine_status_str}",
         f"> **交互说明**: 点击任意表格中的【代币】名称，即可在右侧弹出查看 **🔥 60天持币正相关性 (ρ)** 真实面积图、生命周期及积分时序。",
         f"",
         f"---",
@@ -236,13 +258,20 @@ def generate_report(
         vl_str = f"{r.vl_ratio:.2f}x" if r.vl_ratio > 0 else "—"
         inst_str = f"{r.institutional_hold:.1f}%" if r.institutional_hold > 0 else "—"
         cex_str = f"{r.cex_hold_pct:.1f}% ({r.cex_delta_pct:+.1f}%)" if r.cex_hold_pct > 0 else "—"
-        vwap_str = format_price(r.cb_vwap) if r.cb_vwap > 0 else "—"
         price_str = format_price(r.cb_gecko_price) if r.cb_gecko_price > 0 else "—"
+        if r.cb_vwap > 0:
+            vwap_str = format_price(r.cb_vwap)
+            _cb_n = int(getattr(r, "cb_sample_n", 0) or 0)
+            _n_tag = f" (n={_cb_n})" if _cb_n > 0 else ""
+            cost_price_cell = f"{vwap_str} / {price_str}{_n_tag}"
+        else:
+            cost_price_cell = f"NOT_EVALUATED / {price_str}"
         
-        pnl_str = "中性"
         if r.cb_vwap > 0 and r.cb_gecko_price > 0:
             pnl_val = (r.cb_gecko_price - r.cb_vwap) / r.cb_vwap * 100.0
             pnl_str = f"{pnl_val:+.1f}%"
+        else:
+            pnl_str = "NOT_EVALUATED"
 
         desc = r.series_desc if r.series_desc else f"共振 {r.engine_hits} 引擎"
         if r.confidence_tier == "DENIED" or r.meta_verdict == "DIST":
@@ -254,8 +283,51 @@ def generate_report(
 
         tok_str = format_token_cell(r.token_symbol, r.chain)
         md_lines.append(
-            f"| **{rank}** | {tok_str} | **{r.meta_score:.2f}** | {tier_badge} | `{traj}` {std_str} | {vl_str} | {inst_str} | {cex_str} | {vwap_str} / {price_str} | {pnl_str} | {desc} |"
+            f"| **{rank}** | {tok_str} | **{r.meta_score:.2f}** | {tier_badge} | `{traj}` {std_str} | {vl_str} | {inst_str} | {cex_str} | {cost_price_cell} | {pnl_str} | {desc} |"
         )
+
+    # ── 新入池流水覆盖不足观察区 (INSUFFICIENT_FLOW_COVERAGE) ──
+    _low_cov_obs = [
+        r for r in _pool_all
+        if _is_low_cov(r) and (
+            getattr(r, "acc_count_latest", 0) >= 1
+            or getattr(r, "raw_master_signal", "")
+            or getattr(r, "raw_unified_signal", "")
+        )
+    ]
+    _seen_obs = set()
+    _dedup_obs = []
+    for _r in _low_cov_obs:
+        _ok = f"{_r.chain}:{_r.token_address.lower()}"
+        if _ok not in _seen_obs:
+            _seen_obs.add(_ok)
+            _dedup_obs.append(_r)
+    _dedup_obs.sort(key=lambda x: (getattr(x, "acc_count_latest", 0), float(getattr(x, "flow_coverage", 0.0))), reverse=True)
+    md_lines.extend([
+        "",
+        "### 🔍 新入池流水覆盖不足观察区 (INSUFFICIENT_FLOW_COVERAGE, flow_coverage < 50%)",
+        "",
+    ])
+    if _dedup_obs:
+        md_lines.extend([
+            "| 代币 | 链 | 真实流水覆盖率 | 当前吸筹户数 | 已拦截原始信号 | 状态说明 |",
+            "| :--- | :---: | :---: | :---: | :---: | :--- |",
+        ])
+        for _r in _dedup_obs:
+            _sigs = []
+            if getattr(_r, "raw_master_signal", ""):
+                _sigs.append(f"master:{_r.raw_master_signal}")
+            if getattr(_r, "raw_unified_signal", ""):
+                _sigs.append(f"unified:{_r.raw_unified_signal}")
+            _sig_str = ", ".join(_sigs) if _sigs else "局部吸筹"
+            _tok_obs = format_token_cell(_r.token_symbol, _r.chain)
+            _cov_pct = float(getattr(_r, "flow_coverage", 0.0)) * 100.0
+            _acc_n = int(getattr(_r, "acc_count_latest", 0))
+            md_lines.append(
+                f"| {_tok_obs} | {_r.chain} | {_cov_pct:.1f}% | {_acc_n} | `{_sig_str}` | `INSUFFICIENT_FLOW_COVERAGE` (未入正式ACC榜) |"
+            )
+    else:
+        md_lines.append("> 当前无流水覆盖率 < 50% 且含局部吸筹迹象的新入池标的。")
 
     # ── 第三屏：5 轮时序拟合矩阵 (代币列固定为 | **SYMBOL** |) ──
     md_lines.extend([
@@ -741,6 +813,140 @@ def generate_report(
                 md_lines.append(f"| {sym_str} | {stage_str} | {oi_str} | {ex_str} | {mcap_str} | {ratio_str} | {chg_str} | {top20_str} | {gain_str} | {verdict_str} | {strat_str} |")
     except Exception as e:
         logger.error(f"第十屏构建失败: {e}", exc_info=True)
+    
+    # --- 第十一屏：全网高杠杆衍生品去杠杆与闪崩踩踏风控驾驶舱 ---
+    try:
+        _ai_sum_root = str(Path(__file__).resolve().parent.parent)
+        if _ai_sum_root not in sys.path:
+            sys.path.insert(0, _ai_sum_root)
+        from alpha_oi_scan.leverage_crash_radar import run_leverage_crash_scan
+        crash_res = run_leverage_crash_scan()
+        if crash_res:
+            md_lines.extend([
+                "",
+                "---",
+                "",
+                "## 🚨 第十一屏：全网高杠杆衍生品去杠杆与闪崩踩踏风控驾驶舱 (Extreme Leverage Fragility & Crash Cascading Radar)",
+                "",
+            ])
+            # 提取衍生品快照最新采集时间
+            latest_time_str = "未知"
+            freshness_alert = "✅ 实时数据"
+            try:
+                import sqlite3 as _sql
+                from futures_helper import get_full_futures_scan_time
+                _src_p = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
+                _c = _sql.connect(f"file:{_src_p}?mode=ro", uri=True, timeout=10.0)
+                _max_t = get_full_futures_scan_time(_c, "futures_snapshots")
+                _c.close()
+                if _max_t:
+                    latest_time_str = _max_t
+                    _dt = datetime.strptime(_max_t, "%Y-%m-%d %H:%M:%S")
+                    _diff_h = (datetime.now() - _dt).total_seconds() / 3600.0
+                    if _diff_h > 6.0:
+                        freshness_alert = f"⚠️ 存在时滞 (距今已 {_diff_h:.1f}h，待下轮前置刷新)"
+                    else:
+                        freshness_alert = "✅ 实时同步"
+            except Exception:
+                pass
+
+            md_lines.extend([
+                f"> **核心逻辑**: 当标的 `OI / 流通市值 >= 200%` 或单日去杠杆 `ΔOI <= -30%` 时，场内进入极度脆弱火药桶或连环多杀多踩踏态；结合 CEX 现货 2% 深度抽单与顶背离检测，100% 物理阻断逆势追多与盲目抄底接飞刀。",
+                f"> **数据新鲜度**: 全网衍生品快照时间: `{latest_time_str}` ({freshness_alert})",
+            ])
+            md_lines.extend(["",
+                "### 🚦 看板 A：全网极度脆弱高杠杆火药桶预警榜 Top 15 (OI/Mcap 风险降序)",
+                "| 代币 (Symbol) | 决策阶段 (Stage) | 全网合约持仓 (OI) | 流通市值 (Mcap) | 杠杆倍率 (OI/Mcap) | 24H OI增减 | 资金费率 | 多空比 (LSR) | 极度脆弱性定性 | 推荐风控指令 |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
+            ])
+            for item in crash_res.get("overheat_top", [])[:15]:
+                sym_str = f"**{item['symbol']}**"
+                stage_str = f"**{item['stage']}**"
+                oi_str = f"${item['total_oi_usd']/1e6:.1f}M"
+                mcap_str = f"${item['market_cap_usd']/1e6:.1f}M" if item["market_cap_usd"] > 0 else "—"
+                ratio_str = f"**{item['oi_mcap_ratio']*100:.0f}%**" if item["oi_mcap_ratio"] < 99 else "超标"
+                chg_str = f"{item['oi_change_24h']*100:+.1f}%"
+                fr_str = f"{item['funding_rate']:.5f}"
+                lsr_str = f"{item['long_short_ratio']:.2f}"
+                verdict_str = item["decision_verdict"]
+                strat_str = item["strategy"]
+                md_lines.append(f"| {sym_str} | {stage_str} | {oi_str} | {mcap_str} | {ratio_str} | {chg_str} | {fr_str} | {lsr_str} | {verdict_str} | {strat_str} |")
+                
+            md_lines.extend([
+                "",
+                "### 💀 看板 B：多杀多连环爆仓去杠杆进行时 (ΔOI <= -15% & 踩踏出货)",
+                "| 代币 (Symbol) | 决策阶段 (Stage) | 全网持仓 (OI) | 单日去杠杆幅度 (ΔOI) | 1H 去杠杆 (Δ) | 资金费率 | 多空比 (LSR) | 踩踏微观行为归因 | 强制避险指令 |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
+            ])
+            for item in crash_res.get("crash_top", [])[:10]:
+                sym_str = f"**{item['symbol']}**"
+                stage_str = f"**{item['stage']}**"
+                oi_str = f"${item['total_oi_usd']/1e6:.1f}M"
+                chg_str = f"**{item['oi_change_24h']*100:+.1f}%**"
+                chg1h_str = f"{item['oi_change_1h']*100:+.1f}%"
+                fr_str = f"{item['funding_rate']:.5f}"
+                lsr_str = f"{item['long_short_ratio']:.2f}"
+                verdict_str = item["decision_verdict"]
+                strat_str = item["strategy"]
+                md_lines.append(f"| {sym_str} | {stage_str} | {oi_str} | {chg_str} | {chg1h_str} | {fr_str} | {lsr_str} | {verdict_str} | {strat_str} |")
+                
+            md_lines.extend([
+                "",
+                "### 🚀 看板 C：CEX 衍生品强轧空暴涨突破榜 (Squeeze Surge Top 10)",
+                "| 代币 (Symbol) | 决策阶段 (Stage) | 全网持仓 (OI) | 24H OI增幅 (Δ) | 资金费率 | 多空比 (LSR) | 轧空动能定性 | 顺势交易策略 |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
+            ])
+            for item in crash_res.get("squeeze_top", [])[:10]:
+                sym_str = f"**{item['symbol']}**"
+                stage_str = f"**{item['stage']}**"
+                oi_str = f"${item['total_oi_usd']/1e6:.1f}M"
+                chg_str = f"**{item['oi_change_24h']*100:+.1f}%**"
+                fr_str = f"{item['funding_rate']:.5f}"
+                lsr_str = f"**{item['long_short_ratio']:.2f}**"
+                verdict_str = item["decision_verdict"]
+                strat_str = item["strategy"]
+                md_lines.append(f"| {sym_str} | {stage_str} | {oi_str} | {chg_str} | {fr_str} | {lsr_str} | {verdict_str} | {strat_str} |")
+            cal_sum = crash_res.get("calibration_summary") or {}
+            cal_line = ""
+            if cal_sum:
+                cal_line = (
+                    f"> **60d 动态校准权重** (`{cal_sum.get('weight_mode', 'EQUAL_FALLBACK')}` | "
+                    f"`{cal_sum.get('status', 'N/A')}` | `n={cal_sum.get('sample_n', 0)}` | "
+                    f"做空条件提升 `dist_lift={cal_sum.get('dist_cond_lift_24h')}%` (active={cal_sum.get('dist_resonance_active', 0)}) | "
+                    f"护盘动态阈值 `P{int(float(cal_sum.get('whale_lock_quantile') or 0.5)*100)}={cal_sum.get('whale_lock_rho_threshold')}`)"
+                )
+            md_lines.extend([
+                "",
+                "### ⏳ 看板 D：连续 5 轮高杠杆多快照时序演进轨迹与波动度 (Window = 5 Snapshots)",
+            ])
+            if cal_line:
+                md_lines.append(cal_line)
+            md_lines.extend([
+                "| 代币 (Symbol) | 5 轮持仓演化轨迹 (OI Trajectory) | 初值 → 现值 | 拟合增量 (Δ3/Δ5) | 连升/连降 | px5 / LSR / FR | R² / σ | 动态分 (多/空) | 信号与护盘标签 | 动态时序演化定性 |",
+                "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
+            ])
+            for t in crash_res.get("trajectory_top", [])[:20]:
+                sym_str = f"**{t['symbol']}**"
+                traj_str = f"`{t['trajectory_str']}`"
+                range_str = f"${t['init_oi']:.1f}M → ${t['curr_oi']:.1f}M"
+                p3 = t.get("pct3")
+                p5 = t.get("pct5", t.get("pct_oi", 0.0))
+                delta_str = f"**{t['delta_oi']:+.2f}M ({p5:+.1f}%)**" + (f" / Δ3:{p3:+.1f}%" if p3 is not None else "")
+                step_str = f"↑{t.get('up_steps', 0)}/↓{t.get('dn_steps', 0)}"
+                px_fr_str = f"{t.get('px_pct5', 0.0):+.1f}% / {t.get('long_short_ratio', 1.0):.2f} / {t.get('funding_rate', 0.0)*100:+.3f}%"
+                sigma_str = f"R²={t.get('r2_linearity', 0.0):.2f} / σ={t['sigma_norm']:.2f}"
+                score_str = f"{t.get('long_composite_score', 0.0):.1f} / {t.get('short_composite_score', 0.0):.1f}"
+                tags = [x for x in str(t.get("matched_signals") or "").split(",") if x]
+                if t.get("double_short_resonance"):
+                    tags.append("DOUBLE_SHORT_RESONANCE")
+                if t.get("whale_lock_guard"):
+                    tags.append("WHALE_LOCK_GUARD")
+                tag_str = "`" + ",".join(tags) + "`" if tags else "—"
+                thesis_str = t["thesis"]
+                md_lines.append(f"| {sym_str} | {traj_str} | {range_str} | {delta_str} | {step_str} | {px_fr_str} | {sigma_str} | {score_str} | {tag_str} | {thesis_str} |")
+    except Exception as e:
+        logger.error(f"第十一屏构建失败: {e}", exc_info=True)
+
     md_lines.extend([
         "",
         "---",
@@ -754,17 +960,18 @@ def generate_report(
 
     report_content = "\n".join(md_lines)
 
-    # 写入文件
-    import config as _cfg
-    out_dir = Path(_cfg.REPORT_DIR)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    
-    ts_clean = scan_time.replace(":", "").replace("-", "").replace(" ", "_")
-    report_file = out_dir / f"meta_{ts_clean}.md"
-    report_file.write_text(report_content, encoding="utf-8")
+    # 写入文件（支持单测传入隔离 output_dir 或关闭落盘，避免污染生产报告目录）
+    if write_files:
+        import config as _cfg
+        out_dir = Path(output_dir) if output_dir else Path(_cfg.REPORT_DIR)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-    latest_file = out_dir / "latest_meta_dashboard.md"
-    latest_file.write_text(report_content, encoding="utf-8")
+        ts_clean = scan_time.replace(":", "").replace("-", "").replace(" ", "_")
+        report_file = out_dir / f"meta_{ts_clean}.md"
+        report_file.write_text(report_content, encoding="utf-8")
 
-    logger.info(f"Master Cockpit 总控报告已成功生成: {report_file} 和 {latest_file}")
+        latest_file = out_dir / "latest_meta_dashboard.md"
+        latest_file.write_text(report_content, encoding="utf-8")
+
+        logger.info(f"Master Cockpit 总控报告已成功生成: {report_file} 和 {latest_file}")
     return report_content

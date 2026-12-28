@@ -11,6 +11,15 @@ v4 变更:
   - 在报告头部增设「🚨 撤池 Rugpull 风险高危雷达」，置顶警示 S5 (大撤池) 高危代币
   - 在报告中融合 24h/48h/72h 多尺度 LP 水位与添加占比 (Add%) 看板
 """
+import os as _os, sys as _sys
+_AS_ROOT = _os.path.dirname(_os.path.abspath(__file__))
+if _os.path.basename(_AS_ROOT) != 'AI-SUM' and _os.path.exists(_os.path.join(_os.path.dirname(_AS_ROOT), 'bj_time.py')):
+    _AS_ROOT = _os.path.dirname(_AS_ROOT)
+if _AS_ROOT not in _sys.path:
+    _sys.path.insert(0, _AS_ROOT)
+from bj_time import ensure_beijing_tz as _ensure_bj_tz
+from coverage_helper import s3_valid_clause as _s3_valid_clause
+_ensure_bj_tz()
 import os
 import sqlite3
 import statistics
@@ -20,6 +29,14 @@ from pathlib import Path
 SRC_DB = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
 SUM_DB = os.environ.get("SUM_DB_PATH", "/opt/AI-SUM/select-sum.db")
 REPORT_DIR = os.environ.get("PUMP_REPORT_DIR", "/opt/AI-SUM/report/pump")
+
+
+def _normalize_query_address(token_address):
+    """EVM (0x...) 规范化为小写以命中精确索引；Solana/Sui 等区分大小写地址保持原样。"""
+    s = str(token_address or "").strip()
+    if s.lower().startswith("0x"):
+        return s.lower()
+    return s
 
 
 def connect(path, readonly=False):
@@ -249,9 +266,10 @@ def calc_pump_readiness(src, sumdb, token_address, token_symbol, scan_time):
                 # 缩量上涨说明已经开始拉升，调降前兆分 3 分
                 d1_score = max(0, d1_score - 3)
 
-    # D3 & D6: 真实浓度与大盘/精英双轨制 (限定 snapshot_time <= scan_time)
-    latest_bm = src.execute("""
-        SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address = ? AND snapshot_time <= ?
+    # D3 & D6: 真实浓度与大盘/精英双轨制 (限定 snapshot_time <= scan_time + 毒化过滤)
+    _s3_sql = _s3_valid_clause(src)
+    latest_bm = src.execute(f"""
+        SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address = ? AND snapshot_time <= ?{_s3_sql}
     """, [token_address, scan_time]).fetchone()[0]
 
     concentration = 0
@@ -266,17 +284,17 @@ def calc_pump_readiness(src, sumdb, token_address, token_symbol, scan_time):
     associated_addresses = 0
     associated_ratio = 0.0
     if latest_bm:
-        totals = src.execute("""
+        totals = src.execute(f"""
             SELECT
                 SUM(CASE WHEN is_cex=0 AND is_dex=0 AND is_contract=0 THEN 1 ELSE 0 END) as real_user_count,
                 SUM(CASE WHEN is_accumulating=1 THEN 1 ELSE 0 END) as acc_count,
                 AVG(CASE WHEN is_accumulating=1 THEN acc_score ELSE NULL END) as avg_acc_score,
                 AVG(CASE WHEN is_cex=0 AND is_dex=0 AND is_contract=0 THEN acc_score ELSE NULL END) as avg_macro_score,
-                MAX(control_level) as max_control,
+                CASE MAX(CASE control_level WHEN 'A' THEN 3 WHEN 'B' THEN 2 WHEN 'C' THEN 1 ELSE 0 END) WHEN 3 THEN 'A' WHEN 2 THEN 'B' WHEN 1 THEN 'C' ELSE 'None' END as max_control,
                 COALESCE(MAX(associated_addresses), 0) as associated_addresses,
                 COALESCE(MAX(associated_ratio), 0.0) as associated_ratio
             FROM bubblemap_holders
-            WHERE token_address = ? AND snapshot_time = ?
+            WHERE token_address = ? AND snapshot_time = ?{_s3_sql}
         """, [token_address, latest_bm]).fetchone()
 
         if totals and totals["real_user_count"]:
@@ -296,8 +314,8 @@ def calc_pump_readiness(src, sumdb, token_address, token_symbol, scan_time):
             if control_level in ("A", "B"):
                 d3_score = 15
 
-    # GMGN 已于 Phase 0-A 彻底清理并删除空表 gmgn_holders，underwater_ratio 置默认值
-    underwater_ratio = 0.0
+    # GMGN 已于 Phase 0-A 彻底清理并删除空表 gmgn_holders，未评估显式置 None (DATA-01)
+    underwater_ratio = None
     stealth_pump = False
 
     # D4 & D5: Meta与留存
@@ -460,23 +478,45 @@ def calc_pump_readiness(src, sumdb, token_address, token_symbol, scan_time):
         # 条件1: LP 7d波动率 < 5%
         lp_stable = lp_vol_pct is not None and lp_vol_pct < 5
         
-        # 条件2: 合约 OI 近 3 个快照持续增长
+        q_addr = _normalize_query_address(token_address)
+        # 条件2: 合约 OI 近 3 个快照持续增长 (as_of <= scan_time，消除 LOWER 全表扫描)
         ft_rows = src.execute("""
             SELECT oi_value_usd, funding_rate FROM futures_snapshots
-            WHERE LOWER(token_address)=LOWER(?) ORDER BY scan_time DESC LIMIT 3
-        """, [token_address]).fetchall()
+            WHERE token_address = ? AND scan_time <= ?
+            ORDER BY scan_time DESC LIMIT 3
+        """, [q_addr, scan_time]).fetchall()
         oi_growing = len(ft_rows) == 3 and ft_rows[0]["oi_value_usd"] > ft_rows[2]["oi_value_usd"]
         
         # 条件3: 最新 FR 为负
         fr_negative = len(ft_rows) > 0 and (ft_rows[0]["funding_rate"] or 0) < 0
         
-        # 条件4: 链上吸筹均分近 4 个快照呈上升趋势
-        snap_rows = src.execute("""
-            SELECT AVG(CASE WHEN is_accumulating=1 THEN acc_score END) as avg_score
-            FROM bubblemap_holders
-            WHERE LOWER(token_address)=LOWER(?)
-            GROUP BY snapshot_time ORDER BY snapshot_time DESC LIMIT 4
-        """, [token_address]).fetchall()
+        # 条件4: 链上吸筹均分近 4 个快照呈上升趋势 (两步精确走 idx_bm_token_time 覆盖索引 + as_of <= scan_time)
+        snap_times = [
+            r[0]
+            for r in src.execute(
+                f"""
+                SELECT DISTINCT snapshot_time
+                FROM bubblemap_holders
+                WHERE token_address = ? AND snapshot_time <= ?{_s3_sql}
+                ORDER BY snapshot_time DESC LIMIT 4
+                """,
+                [q_addr, scan_time],
+            ).fetchall()
+            if r[0]
+        ]
+        if snap_times:
+            placeholders = ",".join("?" * len(snap_times))
+            snap_rows = src.execute(
+                f"""
+                SELECT AVG(CASE WHEN is_accumulating=1 THEN acc_score END) as avg_score
+                FROM bubblemap_holders
+                WHERE token_address = ? AND snapshot_time IN ({placeholders}){_s3_sql}
+                GROUP BY snapshot_time ORDER BY snapshot_time DESC
+                """,
+                [q_addr, *snap_times],
+            ).fetchall()
+        else:
+            snap_rows = []
         scores = [r["avg_score"] for r in snap_rows if r["avg_score"]]
         score_rising = len(scores) >= 2 and scores[0] > scores[-1]
         
@@ -497,7 +537,7 @@ def calc_pump_readiness(src, sumdb, token_address, token_symbol, scan_time):
         "oi_usd": oi_usd, "oi_chg": oi_chg, "fr": fr, "ls": ls, "reserve": reserve,
         "avg_acc_score": avg_acc_score, "avg_macro_score": avg_macro_score,
         "lp_vol_pct": lp_vol_pct, "silent_acc": silent_acc,
-        "underwater_ratio": round(underwater_ratio, 4),
+        "underwater_ratio": round(underwater_ratio, 4) if underwater_ratio is not None else None,
         "control_level": control_level,
         "stealth_pump": stealth_pump,
         "associated_addresses": associated_addresses,
@@ -544,7 +584,7 @@ def ensure_pump_alerts_table(sumdb):
             ls              REAL DEFAULT 0,
             reserve_usd     REAL DEFAULT 0,
             silent_acc      INTEGER DEFAULT 0,
-            underwater_ratio REAL DEFAULT 0,
+            underwater_ratio REAL DEFAULT NULL,
             control_level   TEXT DEFAULT 'None',
             stealth_pump    INTEGER DEFAULT 0,
             UNIQUE(scan_time, token_address)
@@ -559,7 +599,7 @@ def ensure_pump_alerts_table(sumdb):
             
     # v4 升级: 新增 underwater_ratio / control_level / stealth_pump / high_leverage_squeeze 列
     v4_cols = {
-        "underwater_ratio": "REAL DEFAULT 0",
+        "underwater_ratio": "REAL DEFAULT NULL",
         "control_level": "TEXT DEFAULT 'None'",
         "stealth_pump": "INTEGER DEFAULT 0",
         "high_leverage_squeeze": "INTEGER DEFAULT 0"
@@ -596,7 +636,7 @@ def save_pump_alerts(sumdb, scan_time, results):
             r["concentration"], r["vol_ratio"], r["oi_usd"], r["oi_chg"],
             r["fr"], r["ls"], r["reserve"],
             1 if r.get("silent_acc") else 0,
-            r.get("underwater_ratio", 0.0),
+            r.get("underwater_ratio", None),
             r.get("control_level", "None"),
             1 if r.get("stealth_pump") else 0,
             1 if r.get("high_leverage_squeeze") else 0,
@@ -641,9 +681,11 @@ def generate_report(scan_time, results):
         lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
         for r in stealth_tokens:
             lp_vol = f"{r.get('lp_vol_pct')}%" if r.get('lp_vol_pct') is not None else "—"
+            uw_val = r.get('underwater_ratio')
+            uw_str = f"{uw_val:.1%}" if uw_val is not None else "NOT_EVALUATED"
             lines.append(
                 f"| **{r['symbol']}** | **{r['score']}** | `🤫 {r.get('control_level', 'None')}` "
-                f"| {r.get('underwater_ratio', 0.0):.1%} | {r['d3']} | {r['vol_ratio']:.2f}x | {lp_vol} |"
+                f"| {uw_str} | {r['d3']} | {r['vol_ratio']:.2f}x | {lp_vol} |"
             )
     else:
         lines.append("> [!TIP]")

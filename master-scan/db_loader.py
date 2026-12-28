@@ -12,6 +12,12 @@ AI-SUM V5 — 数据加载层
 import sqlite3
 import json
 from datetime import datetime, timezone
+import sys as _sys
+from pathlib import Path as _Path
+if str(_Path(__file__).resolve().parent.parent) not in _sys.path:
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+from bj_time import ensure_beijing_tz, now_bj_iso
+ensure_beijing_tz()
 from typing import Optional
 from pathlib import Path
 
@@ -112,17 +118,31 @@ def load_all_tokens(conn: sqlite3.Connection) -> list[dict]:
 # 快照时间序列
 # ============================================================
 
+
+def _s3_valid_clause(conn: sqlite3.Connection, db_alias: str = "src_db") -> str:
+    """若 bubblemap_holders 含 gecko_gate_reason 列，统一排除 s3_blocked=1 毒化快照。"""
+    pragma = f"PRAGMA {db_alias}.table_info(bubblemap_holders)" if db_alias else "PRAGMA table_info(bubblemap_holders)"
+    try:
+        cols = {r[1] for r in conn.execute(pragma).fetchall()}
+    except Exception:
+        return ""
+    if "gecko_gate_reason" in cols:
+        return " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'"
+    return ""
+
+
 def load_snapshot_times(
     conn: sqlite3.Connection,
     chain: str,
     token_address: str,
 ) -> list[str]:
     """返回该代币所有快照时间（升序），字符串格式。"""
+    s3_clause = _s3_valid_clause(conn, "src_db")
     rows = conn.execute(
-        """
+        f"""
         SELECT DISTINCT snapshot_time
         FROM src_db.bubblemap_holders
-        WHERE chain = ? AND token_address = ?
+        WHERE chain = ? AND token_address = ?{s3_clause}
         ORDER BY snapshot_time ASC
         """,
         (chain, token_address),
@@ -145,8 +165,9 @@ def load_snapshot_detail(
     字段：wallet_address, rank, hold_percentage, buy_amt_usd, sell_amt_usd,
           acc_score, is_accumulating, is_cex, is_dex, is_contract, is_supernode
     """
+    s3_clause = _s3_valid_clause(conn, "src_db")
     rows = conn.execute(
-        """
+        f"""
         SELECT
             wallet_address,
             rank,
@@ -164,7 +185,7 @@ def load_snapshot_detail(
             dex_ratio_hop2,
             entity_id
         FROM src_db.bubblemap_holders
-        WHERE chain = ? AND token_address = ? AND snapshot_time = ?
+        WHERE chain = ? AND token_address = ? AND snapshot_time = ?{s3_clause}
         ORDER BY rank ASC
         """,
         (chain, token_address, snapshot_time),
@@ -195,6 +216,7 @@ def load_roster_series(
     if not recent:
         return {}
 
+    s3_clause = _s3_valid_clause(conn, "src_db")
     placeholders = ",".join(["?" for _ in recent])
     rows = conn.execute(
         f"""
@@ -212,7 +234,7 @@ def load_roster_series(
             is_supernode
         FROM src_db.bubblemap_holders
         WHERE chain = ? AND token_address = ?
-          AND snapshot_time IN ({placeholders})
+          AND snapshot_time IN ({placeholders}){s3_clause}
         ORDER BY snapshot_time ASC, rank ASC
         """,
         [chain, token_address] + list(recent),
@@ -239,22 +261,23 @@ def load_acc_hold_history(
     返回最近 limit 个快照的 (snapshot_time, acc_hold_pct) 序列（升序）。
     两步法：先覆盖索引选出 min_snap，再范围扫描聚合，单币仅需 5ms。
     """
-    snaps = conn.execute("""
+    s3_clause = _s3_valid_clause(conn, "src_db")
+    snaps = conn.execute(f"""
         SELECT DISTINCT snapshot_time
         FROM src_db.bubblemap_holders
-        WHERE chain = ? AND token_address = ?
+        WHERE chain = ? AND token_address = ?{s3_clause}
         ORDER BY snapshot_time DESC
         LIMIT ?
     """, (chain, token_address, limit)).fetchall()
     if not snaps:
         return []
     min_snap = snaps[-1][0]
-    rows = conn.execute("""
+    rows = conn.execute(f"""
         SELECT
             snapshot_time,
             ROUND(SUM(CASE WHEN is_accumulating=1 THEN hold_percentage ELSE 0 END), 4) AS acc_hold
         FROM src_db.bubblemap_holders
-        WHERE chain = ? AND token_address = ? AND snapshot_time >= ?
+        WHERE chain = ? AND token_address = ? AND snapshot_time >= ?{s3_clause}
         GROUP BY snapshot_time
         ORDER BY snapshot_time ASC
     """, (chain, token_address, min_snap)).fetchall()
@@ -319,7 +342,7 @@ def save_diff_cache(
     diff_data: dict,
 ) -> None:
     """写入 diff 缓存（已存在则覆盖）。"""
-    now = datetime.now(timezone.utc).isoformat()
+    now = now_bj_iso()
     conn.execute(
         """
         INSERT OR REPLACE INTO snapshot_diff_cache
@@ -358,7 +381,7 @@ def upsert_watchlist(
     - 已存在 ACTIVE：更新 last_updated / trigger_pattern / signal_level / trigger_detail，重置计数
     返回 True 表示新增，False 表示更新。
     """
-    now = datetime.now(timezone.utc).isoformat()
+    now = now_bj_iso()
     existing = conn.execute(
         "SELECT id, status FROM watchlist WHERE chain=? AND token_address=?",
         (chain, token_address),
@@ -422,7 +445,7 @@ def update_watchlist_status(
 ) -> None:
     """人工更新状态（DISMISSED / PUMPED / EXPIRED）。"""
     sql = "UPDATE watchlist SET status=?, last_updated=? WHERE chain=? AND token_address=?"
-    now = datetime.now(timezone.utc).isoformat()
+    now = now_bj_iso()
     conn.execute(sql, (status, now, chain, token_address))
     if notes:
         conn.execute(
@@ -445,7 +468,7 @@ def record_scan_run(
     report_path: str = None,
 ) -> int:
     """写入扫描运行记录，返回 run_id。"""
-    now = datetime.now(timezone.utc).isoformat()
+    now = now_bj_iso()
     cursor = conn.execute(
         """
         INSERT INTO scan_runs

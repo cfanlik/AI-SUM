@@ -12,6 +12,12 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from datetime import datetime, timedelta, timezone
+import sys as _sys
+from pathlib import Path as _Path
+if str(_Path(__file__).resolve().parent.parent) not in _sys.path:
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+from bj_time import BJ_TZ, ensure_beijing_tz, now_bj
+ensure_beijing_tz()
 from statistics import median
 from typing import Dict, List, Optional, Any
 
@@ -51,7 +57,7 @@ def parse_dt(v: Any) -> datetime:
     else:
         dt = datetime.fromisoformat(s)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=BJ_TZ)
     return dt
 
 def format_price(p: float) -> str:
@@ -81,17 +87,23 @@ def get_latest_market(conn: sqlite3.Connection, chain: str, token: str, cutoff: 
     return conn.execute(query, params).fetchone()
 
 def calculate_holder_metrics(conn: sqlite3.Connection, chain: str, token: str, a_time: str) -> Dict[str, Any]:
+    import sys as _sys
+    from pathlib import Path as _Path
+    _rr = str(_Path(__file__).resolve().parent.parent)
+    if _rr not in _sys.path: _sys.path.insert(0, _rr)
+    from coverage_helper import s3_valid_clause as _s3_valid_clause
+    _s3_sql = _s3_valid_clause(conn)
     latest_time_row = conn.execute(
-        """SELECT MAX(snapshot_time) FROM bubblemap_holders
-           WHERE chain=? AND token_address=? AND snapshot_time<=?""",
+        f"""SELECT MAX(snapshot_time) FROM bubblemap_holders
+           WHERE chain=? AND token_address=? AND snapshot_time<=?{_s3_sql}""",
         (chain, token, a_time)
     ).fetchone()
     latest_time = latest_time_row[0] if latest_time_row else None
 
     prev_cutoff = (parse_dt(a_time) - timedelta(days=7)).isoformat(sep=" ")
     prev_time_row = conn.execute(
-        """SELECT MAX(snapshot_time) FROM bubblemap_holders
-           WHERE chain=? AND token_address=? AND snapshot_time<=?""",
+        f"""SELECT MAX(snapshot_time) FROM bubblemap_holders
+           WHERE chain=? AND token_address=? AND snapshot_time<=?{_s3_sql}""",
         (chain, token, prev_cutoff)
     ).fetchone()
     prev_time = prev_time_row[0] if prev_time_row else None
@@ -107,10 +119,10 @@ def calculate_holder_metrics(conn: sqlite3.Connection, chain: str, token: str, a
             "status": "HOLDER_SNAPSHOT_MISSING"
         }
 
-    sql_rank = """
+    sql_rank = f"""
         SELECT COALESCE(is_accumulating, 0) as is_acc, COALESCE(hold_percentage, 0) as hold_pct, wallet_address
         FROM bubblemap_holders
-        WHERE chain=? AND token_address=? AND snapshot_time=?
+        WHERE chain=? AND token_address=? AND snapshot_time=?{_s3_sql}
         ORDER BY rank ASC LIMIT 300
     """
     latest_holders = conn.execute(sql_rank, (chain, token, latest_time)).fetchall()
@@ -131,10 +143,10 @@ def calculate_holder_metrics(conn: sqlite3.Connection, chain: str, token: str, a
     ratio_val = acc_count / len(latest_holders)
     delta_val = sum(r["hold_pct"] for r in latest_holders) - sum(r["hold_pct"] for r in prev_holders)
 
-    sql_cohort_latest = """
+    sql_cohort_latest = f"""
         SELECT wallet_address, COALESCE(hold_percentage, 0) as hold_pct
         FROM bubblemap_holders
-        WHERE chain=? AND token_address=? AND snapshot_time=?
+        WHERE chain=? AND token_address=? AND snapshot_time=?{_s3_sql}
         ORDER BY rank ASC LIMIT 50
     """
     cohort_latest_rows = conn.execute(sql_cohort_latest, (chain, token, latest_time)).fetchall()
@@ -149,7 +161,7 @@ def calculate_holder_metrics(conn: sqlite3.Connection, chain: str, token: str, a
             SELECT wallet_address, COALESCE(hold_percentage, 0) as hold_pct
             FROM bubblemap_holders
             WHERE chain=? AND token_address=? AND snapshot_time=?
-              AND wallet_address IN ({placeholders})
+              AND wallet_address IN ({placeholders}){_s3_sql}
         """
         prev_cohort_rows = conn.execute(sql_cohort_prev, [chain, token, prev_time] + addresses).fetchall()
         prev_cohort_map = {r["wallet_address"]: r["hold_pct"] for r in prev_cohort_rows}
@@ -205,7 +217,7 @@ def generate_report(as_of_arg: Optional[str] = None, dry_run: bool = False) -> i
         as_of = as_of_arg
     else:
         max_scan_time = select_conn.execute("SELECT MAX(scan_time) FROM gecko_market_data").fetchone()[0]
-        as_of = max_scan_time if max_scan_time else datetime.utcnow().isoformat(timespec='seconds') + "Z"
+        as_of = max_scan_time if max_scan_time else now_bj(aware=True).isoformat(timespec='seconds')
         
     as_of_dt = parse_dt(as_of)
     print(f"数据时钟基线 (as_of_utc): {as_of}")
@@ -263,7 +275,7 @@ def generate_report(as_of_arg: Optional[str] = None, dry_run: bool = False) -> i
     def ensure_utc(v: Any) -> datetime:
         if isinstance(v, datetime):
             if v.tzinfo is None:
-                return v.replace(tzinfo=timezone.utc)
+                return v.replace(tzinfo=BJ_TZ)
             return v
         return parse_dt(v)
 
@@ -397,7 +409,7 @@ def generate_report(as_of_arg: Optional[str] = None, dry_run: bool = False) -> i
 
     doc = {
         "report_metadata": {
-            "report_generated_at_utc": datetime.now(timezone.utc).isoformat(timespec='seconds') + "Z",
+            "report_generated_at_utc": now_bj(aware=True).isoformat(timespec='seconds'),
             "as_of_utc": as_of,
             "evaluation_status": evaluation_status,
             "evaluation_reason": evaluation_reason,

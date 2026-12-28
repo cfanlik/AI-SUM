@@ -16,6 +16,12 @@ import logging
 from datetime import datetime, timedelta
 from typing import Dict, List, Any
 
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in _sys.path:
+    _sys.path.insert(0, _REPO_ROOT)
+from coverage_helper import s3_valid_clause as _s3_valid_clause, table_has_column as _table_has_column
 logger = logging.getLogger("meta-verdict.handover")
 
 
@@ -42,6 +48,17 @@ def scan_position_handovers(
         return result
 
     cursor = src_conn.cursor()
+    try:
+        bm_cols = {r[1] for r in cursor.execute("PRAGMA table_info(bubblemap_holders)").fetchall()}
+    except Exception:
+        bm_cols = set()
+    # 严禁将 buy_amt_usd（实为代币数量 qty）回退充当 cost_usd
+    if "gmgn_buy_cost_usd" in bm_cols:
+        cost_expr = "COALESCE(gmgn_buy_cost_usd, 0.0) AS cost_usd"
+    else:
+        cost_expr = "0.0 AS cost_usd"
+    _s3_sql = _s3_valid_clause(src_conn)
+    _gk_has_chain = _table_has_column(src_conn, "gecko_market_data", "chain")
 
     for t in tokens:
         chain = t.get("chain", "")
@@ -52,7 +69,7 @@ def scan_position_handovers(
         # 1. 查询最新快照 (命中 idx_bm_snapshot 覆盖索引)
         try:
             row = cursor.execute(
-                "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE chain = ? AND token_address = ?",
+                f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE chain = ? AND token_address = ?{_s3_sql}",
                 (chain, addr)
             ).fetchone()
             latest_snap = row[0] if row else None
@@ -73,7 +90,7 @@ def scan_position_handovers(
             cutoff = (dt_latest - timedelta(days=offset)).strftime("%Y-%m-%d %H:%M:%S")
             try:
                 h_row = cursor.execute(
-                    "SELECT snapshot_time FROM bubblemap_holders WHERE chain = ? AND token_address = ? AND snapshot_time <= ? ORDER BY snapshot_time DESC LIMIT 1",
+                    f"SELECT snapshot_time FROM bubblemap_holders WHERE chain = ? AND token_address = ? AND snapshot_time <= ?{_s3_sql} ORDER BY snapshot_time DESC LIMIT 1",
                     (chain, addr, cutoff)
                 ).fetchone()
                 if h_row and h_row[0]:
@@ -95,11 +112,11 @@ def scan_position_handovers(
 
         # 3. 查最新快照中的持仓大户 (命中 idx_bm_snap_chain_token 复合索引)
         try:
-            late_holders = cursor.execute("""
-                SELECT wallet_address, hold_amount, hold_percentage
+            late_holders = cursor.execute(f"""
+                SELECT wallet_address, hold_amount, hold_percentage, {cost_expr}
                 FROM bubblemap_holders
                 WHERE snapshot_time = ? AND chain = ? AND token_address = ?
-                  AND is_cex = 0 AND is_contract = 0 AND hold_percentage >= 1.0
+                  AND is_cex = 0 AND is_contract = 0 AND hold_percentage >= 1.0{_s3_sql}
                 ORDER BY hold_percentage DESC
             """, (latest_snap, chain, addr)).fetchall()
         except Exception as e:
@@ -111,10 +128,16 @@ def scan_position_handovers(
 
         # 4. 查代币现价
         try:
-            p_row = cursor.execute(
-                "SELECT price_usd FROM gecko_market_data WHERE token_address = ? AND price_usd > 0 ORDER BY scan_time DESC LIMIT 1",
-                (addr,)
-            ).fetchone()
+            if _gk_has_chain:
+                p_row = cursor.execute(
+                    "SELECT price_usd FROM gecko_market_data WHERE chain = ? AND token_address = ? AND price_usd > 0 ORDER BY scan_time DESC LIMIT 1",
+                    (chain, addr)
+                ).fetchone()
+            else:
+                p_row = cursor.execute(
+                    "SELECT price_usd FROM gecko_market_data WHERE token_address = ? AND price_usd > 0 ORDER BY scan_time DESC LIMIT 1",
+                    (addr,)
+                ).fetchone()
             price_usd = float(p_row[0]) if p_row and p_row[0] is not None else 0.0
         except Exception:
             price_usd = 0.0
@@ -125,17 +148,17 @@ def scan_position_handovers(
         # 5. 遍历采样快照对比等额平移
         for h_snap, span_days in sorted(valid_hist_snaps, key=lambda x: x[1], reverse=True):
             try:
-                hist_holders = cursor.execute("""
-                    SELECT wallet_address, hold_amount, hold_percentage
+                hist_holders = cursor.execute(f"""
+                    SELECT wallet_address, hold_amount, hold_percentage, {cost_expr}
                     FROM bubblemap_holders
                     WHERE snapshot_time = ? AND chain = ? AND token_address = ?
-                      AND is_cex = 0 AND is_contract = 0 AND hold_percentage >= 1.0
+                      AND is_cex = 0 AND is_contract = 0 AND hold_percentage >= 1.0{_s3_sql}
                 """, (h_snap, chain, addr)).fetchall()
             except Exception:
                 hist_holders = []
 
             for eh in hist_holders:
-                e_addr, e_amt, e_pct = eh
+                e_addr, e_amt, e_pct, e_cost = eh
                 e_amt = float(e_amt or 0.0)
                 eff_usd = e_amt * price_usd
 

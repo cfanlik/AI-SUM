@@ -12,6 +12,11 @@ import sys
 import sqlite3
 import argparse
 from datetime import datetime, timezone
+_AS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _AS_ROOT not in sys.path:
+    sys.path.insert(0, _AS_ROOT)
+from futures_helper import get_full_futures_scan_time
+from coverage_helper import s3_valid_clause as _s3_valid_clause
 
 # ── 路径与配置 ──
 _ENV_PATH = "/opt/AI-SUM/.env"
@@ -37,7 +42,7 @@ def get_direct_connection() -> sqlite3.Connection:
 def check_coordination(conn: sqlite3.Connection, chain: str, token_address: str) -> dict | None:
     """
     对指定代币执行 CEX-DEX 协同共振分析。
-    若触发 C10(CEX-DEX-ACC) 信号，返回包含详细指标的字典，否则返回 None。
+    因当前缺乏独立 CEX 提现归属证据，显式返回 status='NOT_EVALUATED' 且 triggered=False（严禁误报 C10）。
     """
     # 1. 检查 CEX 合约资金异动 (futures_snapshots)
     latest_ft = conn.execute("""
@@ -48,7 +53,7 @@ def check_coordination(conn: sqlite3.Connection, chain: str, token_address: str)
     """, [token_address]).fetchone()
 
     if not latest_ft:
-        return None
+        return {"triggered": False, "status": "NOT_EVALUATED", "signal": "C10(CEX-DEX-ACC)", "reason": "no_futures_snapshot"}
 
     oi_chg = latest_ft["oi_change_24h"] or 0.0
     oi_usd = latest_ft["oi_value_usd"] or 0.0
@@ -56,72 +61,59 @@ def check_coordination(conn: sqlite3.Connection, chain: str, token_address: str)
 
     # 触发阈值：24h OI 暴增 >= 30%，且合约持仓有一定底色 (>= $50k)
     if oi_chg < 0.30 or oi_usd < 50000:
-        return None
+        return {"triggered": False, "status": "NOT_EVALUATED", "signal": "C10(CEX-DEX-ACC)", "reason": "below_oi_threshold", "symbol": symbol, "oi_change_24h": oi_chg, "oi_value_usd": oi_usd}
 
     # 2. 检查链上吸筹大户 (bubblemap_holders) 中是否有 CEX 提现共振
-    # 2.1 找出最新一次的快照时间
-    latest_snap = conn.execute("""
+    # 2.1 找出最新非毒化快照时间
+    s3_sql = _s3_valid_clause(conn, db_alias="src_db")
+    latest_snap = conn.execute(f"""
         SELECT MAX(snapshot_time) FROM src_db.bubblemap_holders
-        WHERE chain = ? AND token_address = ?
+        WHERE chain = ? AND token_address = ?{s3_sql}
     """, [chain, token_address]).fetchone()
 
-    if not latest_snap or not latest_snap[0]:
-        return None
-    snap_time = latest_snap[0]
+    snap_time = latest_snap[0] if latest_snap and latest_snap[0] else None
+    if not snap_time:
+        return {
+            "triggered": False,
+            "status": "NOT_EVALUATED",
+            "signal": "C10(CEX-DEX-ACC)",
+            "reason": "no_valid_bubblemap_snapshot",
+            "symbol": symbol,
+            "oi_change_24h": oi_chg,
+            "oi_value_usd": oi_usd,
+            "snap_time": None,
+        }
 
-    # 2.2 提取该快照下 is_accumulating = 1 且资金来源主要来自 CEX 的非合约、非交易所大户
-    # dex_ratio_hop2 <= 0.30 意味着超过 70% 的资金二跳来源为非 DEX（即 CEX 提现流入）
-    whales = conn.execute("""
-        SELECT wallet_address, hold_percentage, buy_amt_usd, dex_ratio_hop2, acc_score
+    # 2.2 dex_ratio_hop2 <= 0.30 不能等同于 CEX 提现证据，仅保留可审计统计并显式返回 NOT_EVALUATED
+    whales = conn.execute(f"""
+        SELECT wallet_address, hold_percentage, dex_ratio_hop2, acc_score
         FROM src_db.bubblemap_holders
         WHERE chain = ? AND token_address = ? AND snapshot_time = ?
-          AND is_accumulating = 1 AND is_cex = 0 AND is_contract = 0
+          AND is_accumulating = 1 AND is_cex = 0 AND is_contract = 0{s3_sql}
     """, [chain, token_address, snap_time]).fetchall()
-
-    if not whales:
-        return None
-
-    cex_withdraw_whales = []
-    total_acc_whales = len(whales)
-
-    for w in whales:
-        dex_hop2 = w["dex_ratio_hop2"]
-        # 二跳非 DEX 占比高，或直接标记为 CEX 提现归集
-        if dex_hop2 is not None and dex_hop2 <= 0.30:
-            cex_withdraw_whales.append(w)
-
-    if not cex_withdraw_whales:
-        return None
-
-    # 协同共振达成！
-    cex_withdraw_whales_cnt = len(cex_withdraw_whales)
-    cex_withdraw_hold_pct = sum(w["hold_percentage"] for w in cex_withdraw_whales)
-    avg_acc_score = sum(w["acc_score"] for w in cex_withdraw_whales) / cex_withdraw_whales_cnt
+    candidate_cnt = sum(1 for w in whales if w["dex_ratio_hop2"] is not None and w["dex_ratio_hop2"] <= 0.30)
 
     return {
-        "triggered": True,
+        "triggered": False,
+        "status": "NOT_EVALUATED",
         "signal": "C10(CEX-DEX-ACC)",
+        "reason": "dex_ratio_hop2_insufficient_for_cex_withdrawal_attribution",
         "symbol": symbol,
         "oi_change_24h": oi_chg,
         "oi_value_usd": oi_usd,
         "funding_rate": latest_ft["funding_rate"] or 0.0,
         "long_short_ratio": latest_ft["long_short_ratio"] or 1.0,
-        "cex_withdraw_whales_cnt": cex_withdraw_whales_cnt,
-        "cex_withdraw_hold_pct": round(cex_withdraw_hold_pct, 3),
-        "avg_acc_score": round(avg_acc_score, 1),
-        "total_acc_whales": total_acc_whales,
-        "snap_time": snap_time
+        "candidate_whales_cnt": candidate_cnt,
+        "total_acc_whales": len(whales),
+        "snap_time": snap_time,
     }
 
 def scan_all_coordination(conn: sqlite3.Connection) -> list[dict]:
     """遍历符合 CEX 合约异动条件的代币进行 CEX-DEX 协同共振检测（漏斗级超高效率优化版）"""
-    # 1. 找出最新一期 futures_snapshots 扫描时间
-    latest_scan_time_row = conn.execute("""
-        SELECT MAX(scan_time) FROM src_db.futures_snapshots
-    """).fetchone()
-    if not latest_scan_time_row or not latest_scan_time_row[0]:
+    # 1. 找出最新一期完整 futures_snapshots 扫描时间 (过滤单币残缺批)
+    latest_scan_time = get_full_futures_scan_time(conn, "src_db.futures_snapshots")
+    if not latest_scan_time:
         return []
-    latest_scan_time = latest_scan_time_row[0]
 
     # 2. 从符合 CEX 暴增阈值的代币列表中进行筛选
     # 限制 24h OI 变化 >= 30%，且 OI 总额 >= $50k，且只针对最新扫描数据
@@ -143,7 +135,7 @@ def scan_all_coordination(conn: sqlite3.Connection) -> list[dict]:
         chain = chain_row["chain"] if chain_row else "bsc"
         
         res = check_coordination(conn, chain, token_address)
-        if res:
+        if res and res.get("triggered"):
             res["chain"] = chain
             res["token_address"] = token_address
             results.append(res)
@@ -161,7 +153,7 @@ if __name__ == "__main__":
     if args.address:
         print(f"[*] 正在测试单代币: {args.chain}/{args.address}...")
         res = check_coordination(conn, args.chain, args.address)
-        if res:
+        if res and res.get("triggered"):
             print(f"[C10 TRIGGERED] 触发协同共振！")
             for k, v in res.items():
                 print(f"  {k}: {v}")

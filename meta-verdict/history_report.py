@@ -6,12 +6,24 @@ AI-SUM 长期分析报告 V3.0
 只读 select.db，可写 select-sum.db
 输出: /opt/AI-SUM/report/history/history_MMDD_HHMM.md (每6小时1份)
 """
+import os as _os, sys as _sys
+_AS_ROOT = _os.path.dirname(_os.path.abspath(__file__))
+if _os.path.basename(_AS_ROOT) != 'AI-SUM' and _os.path.exists(_os.path.join(_os.path.dirname(_AS_ROOT), 'bj_time.py')):
+    _AS_ROOT = _os.path.dirname(_AS_ROOT)
+if _AS_ROOT not in _sys.path:
+    _sys.path.insert(0, _AS_ROOT)
+from bj_time import ensure_beijing_tz as _ensure_bj_tz
+_ensure_bj_tz()
 import os
 import sqlite3
 import statistics
 from datetime import datetime, timedelta
 from pathlib import Path
 from collections import defaultdict
+from gecko_price_resolver import (
+    get_gecko_window_bounds,
+    resolve_signal_backtest_prices,
+)
 import math
 
 SRC_DB = os.environ.get("SRC_DB_PATH", "/opt/select-coin/data/select.db")
@@ -89,9 +101,12 @@ def backtest_watchlist(src, sumdb):
         FROM watchlist WHERE signal_level IN ('DIAMOND','RED','YELLOW')
     """).fetchall()
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    now_dt = datetime.now()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    gecko_min_time, _ = get_gecko_window_bounds(src)
     results = []
     skipped_today = 0
+    truncated_no_entry = 0
 
     for t in tokens:
         addr = t["token_address"]
@@ -100,7 +115,6 @@ def backtest_watchlist(src, sumdb):
         # P-FIX: 用 find_first_signal 替代 last_updated
         first_seen = find_first_signal(sumdb, sym, addr)
         if not first_seen:
-            # fallback 到 last_updated
             first_seen = t["last_updated"]
 
         sig_date = first_seen[:19].replace("T", " ").split("+")[0]
@@ -114,123 +128,28 @@ def backtest_watchlist(src, sumdb):
             skipped_today += 1
             continue
 
-        # 入场价 (带链式时间最接近兜底价格)
-        p0 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, sig_date)
-        ).fetchone()
-        
-        if not p0 or p0[0] <= 0:
-            # 链式时序最接近兜底价格 (找离信号时间绝对差最小的非 0 价格)
-            p0_fb = src.execute(
-                "SELECT price_usd FROM gecko_market_data "
-                "WHERE token_address=? AND price_usd>0 "
-                "ORDER BY ABS(strftime('%s', scan_time) - strftime('%s', ?)) LIMIT 1",
-                (addr, sig_date)
-            ).fetchone()
-            if p0_fb and p0_fb[0] > 0:
-                entry = p0_fb[0]
-            else:
-                continue
-        else:
-            entry = p0[0]
-
-        # 1d 后价格
-        d1 = (sd + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-        p1 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d1)
-        ).fetchone()
-
-        # 3d 后价格
-        d3 = (sd + timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S")
-        p3 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d3)
-        ).fetchone()
-
-        # MDD: 信号后所有价格中的最低点
-        all_prices = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0",
-            (addr, sig_date)
-        ).fetchall()
-        mdd = None
-        if all_prices and entry > 0:
-            min_price = min(p[0] for p in all_prices)
-            mdd = (min_price - entry) / entry * 100
-
-        # 7d 后价格
-        d7 = (sd + timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-        p7 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d7)
-        ).fetchone()
-
-        # 14d 后价格
-        d14 = (sd + timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
-        p14 = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d14)
-        ).fetchone()
-
-        # 最新价格
-        pnow = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND price_usd>0 "
-            "ORDER BY scan_time DESC LIMIT 1", (addr,)
-        ).fetchone()
-
-        days_held = (datetime.now() - sd).days
-
-        # 动态 168h 滚动收益计算
-        d_roll = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-        p_roll = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-            "ORDER BY scan_time LIMIT 1", (addr, d_roll)
-        ).fetchone()
-        
-        rolling_7d_ret = None
-        if p_roll and pnow:
-            rolling_7d_ret = (pnow[0] - p_roll[0]) / p_roll[0] * 100
-        else:
-            # fallback 到 entry (信号发出尚不足 7d)
-            if entry > 0 and pnow:
-                rolling_7d_ret = (pnow[0] - entry) / entry * 100
-
-        # Peak Return (7 天窗口内最高价格触及率)
-        peak_return = None
-        p_peaks = src.execute(
-            "SELECT price_usd FROM gecko_market_data "
-            "WHERE token_address=? AND scan_time>=? AND scan_time<=? AND price_usd>0",
-            (addr, sig_date, d7)
-        ).fetchall()
-        if p_peaks and entry > 0:
-            max_p = max(p[0] for p in p_peaks)
-            peak_return = (max_p - entry) / entry * 100
-        elif entry > 0 and pnow:
-            peak_return = max(0.0, (pnow[0] - entry) / entry * 100)
+        resolved = resolve_signal_backtest_prices(
+            src, sumdb, addr, sym, sd, gecko_min_time=gecko_min_time, now_dt=now_dt
+        )
+        if resolved["entry"] is None:
+            truncated_no_entry += 1
+            continue
 
         r = {
             "symbol": sym, "signal": t["signal_level"],
-            "date": sig_date[:10], "entry": entry,
-            "ret_1d": ((p1[0] - entry) / entry * 100) if p1 else None,
-            "ret_3d": ((p3[0] - entry) / entry * 100) if p3 else None,
-            "ret_7d": ((p7[0] - entry) / entry * 100) if p7 else None,
-            "ret_14d": ((p14[0] - entry) / entry * 100) if p14 else None,
-            "ret_now": ((pnow[0] - entry) / entry * 100) if pnow else None,
-            "price_now": pnow[0] if pnow else 0,
-            "days_held": days_held,
+            "date": sig_date[:10], "entry": resolved["entry"],
+            "entry_source": resolved["entry_source"],
+            "ret_1d": resolved["ret_1d"],
+            "ret_3d": resolved["ret_3d"],
+            "ret_7d": resolved["ret_7d"],
+            "ret_14d": resolved["ret_14d"],
+            "ret_now": resolved["ret_now"],
+            "price_now": resolved["pnow"],
+            "days_held": resolved["days_held"],
             "addr": addr,
-            "mdd": mdd,
-            "rolling_7d_ret": rolling_7d_ret,
-            "peak_return": peak_return,
+            "mdd": resolved["mdd"],
+            "rolling_7d_ret": resolved["rolling_7d_ret"],
+            "peak_return": resolved["peak_return"],
         }
         results.append(r)
 
@@ -239,7 +158,6 @@ def backtest_watchlist(src, sumdb):
     market_beta = 0.0
     if rollings:
         try:
-            import statistics
             market_beta = statistics.median(rollings)
         except Exception:
             pass
@@ -251,8 +169,14 @@ def backtest_watchlist(src, sumdb):
             r["alpha_ret"] = None
 
     # 汇总
+    exact_cnt = sum(1 for r in results if r.get("entry_source") == "gecko_exact")
+    arch_cnt = sum(1 for r in results if r.get("entry_source") == "token_history_archived")
+    gecko_min_day = gecko_min_time[:10] if gecko_min_time else "N/A"
     lines = ["## 📊 信号回测（首次信号时间 × 收益验证）", ""]
-    lines.append(f"> 时间基准: meta_snapshots/unified_results 首次信号时间 | 过滤当天信号 {skipped_today} 个")
+    lines.append(
+        f"> 时间基准: meta_snapshots/unified_results 首次信号时间 | 行情窗口起点: {gecko_min_day} | "
+        f"精确热窗={exact_cnt}, 历史固化还原={arch_cnt}, 缺早期行情截断跳过={truncated_no_entry}, 过滤当天={skipped_today}"
+    )
     lines.append("")
 
     # 按信号分组统计
@@ -260,11 +184,11 @@ def backtest_watchlist(src, sumdb):
     def _avg(lst): return f"{sum(lst)/len(lst):+.1f}%" if lst else "—"
     def _med(lst): return f"{statistics.median(lst):+.1f}%" if lst else "—"
 
-    # 全量 precision 统计
+    # 全量 precision 统计（已排除假 +0.0% 跨月碰撞与无入场基准截断标的）
     all_acc_rnow = [r["ret_now"] for r in results if r["ret_now"] is not None]
     precision = f"{sum(1 for x in all_acc_rnow if x > 0) / len(all_acc_rnow) * 100:.0f}%" if all_acc_rnow else "—"
-    lines += ["### 汇总", "",
-              f"> 信号 Precision（全信号口径: 盈利/总DIAMOND+RED+YELLOW）: **{precision}** ({sum(1 for x in all_acc_rnow if x > 0)}/{len(all_acc_rnow)})",
+    lines += ["### 汇总（全有效样本：严格时序窗口 + 历史固化基线）", "",
+              f"> 信号 Precision（全有效样本: 盈利/总有效DIAMOND+RED+YELLOW）: **{precision}** ({sum(1 for x in all_acc_rnow if x > 0)}/{len(all_acc_rnow)})",
               "",
               "| 信号 | 样本 | 1d胜率 | 3d胜率 | 7d胜率 | 至今胜率 | 至今均收 | 至今中位 | MDD中位 |",
               "|------|------|--------|--------|--------|---------|---------|---------|---------|"]
@@ -278,6 +202,24 @@ def backtest_watchlist(src, sumdb):
         rnow = [r["ret_now"] for r in grp if r["ret_now"] is not None]
         mdds = [r["mdd"] for r in grp if r["mdd"] is not None]
         lines.append(f"| {sig} | {len(grp)} | {_wr(r1)} | {_wr(r3)} | {_wr(r7)} | {_wr(rnow)} | {_avg(rnow)} | {_med(rnow)} | {_med(mdds)} |")
+
+    exact_results = [r for r in results if r.get("entry_source") == "gecko_exact"]
+    if exact_results:
+        ex_rnow = [r["ret_now"] for r in exact_results if r["ret_now"] is not None]
+        ex_prec = f"{sum(1 for x in ex_rnow if x > 0) / len(ex_rnow) * 100:.0f}%" if ex_rnow else "—"
+        lines += ["", f"### 近窗口完整样本汇总（{gecko_min_day} 起，免截断 Precision: **{ex_prec}** {sum(1 for x in ex_rnow if x > 0)}/{len(ex_rnow)}）", "",
+                  "| 信号 | 样本 | 1d胜率 | 3d胜率 | 7d胜率 | 至今胜率 | 至今均收 | 至今中位 | MDD中位 |",
+                  "|------|------|--------|--------|--------|---------|---------|---------|---------|"]
+        for sig in ["DIAMOND", "RED", "YELLOW"]:
+            grp = [r for r in exact_results if r["signal"] == sig]
+            if not grp:
+                continue
+            r1 = [r["ret_1d"] for r in grp if r["ret_1d"] is not None]
+            r3 = [r["ret_3d"] for r in grp if r["ret_3d"] is not None]
+            r7 = [r["ret_7d"] for r in grp if r["ret_7d"] is not None]
+            rnow = [r["ret_now"] for r in grp if r["ret_now"] is not None]
+            mdds = [r["mdd"] for r in grp if r["mdd"] is not None]
+            lines.append(f"| {sig} | {len(grp)} | {_wr(r1)} | {_wr(r3)} | {_wr(r7)} | {_wr(rnow)} | {_avg(rnow)} | {_med(rnow)} | {_med(mdds)} |")
 
     # 新增：滚动 168h 区间回测汇总渲染 (双轴重构)
     lines += ["", "### 动态滚动 168h 回测汇总", "",
@@ -320,8 +262,9 @@ def migration_analysis(src, sumdb):
     d7 = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
     d14 = (now - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
 
+    s3_sql = _hr_s3_valid_clause(src)
     tokens = src.execute(
-        "SELECT DISTINCT token_address FROM bubblemap_holders"
+        f"SELECT DISTINCT token_address FROM bubblemap_holders WHERE 1=1{s3_sql}"
     ).fetchall()
 
     sym_map = {}
@@ -345,14 +288,14 @@ def migration_analysis(src, sumdb):
             return None
         new_rows = src.execute(
             "SELECT wallet_address, rank, hold_percentage, is_accumulating "
-            "FROM bubblemap_holders WHERE token_address=? AND snapshot_time=? "
-            "AND rank<=100 AND is_cex=0 AND is_contract=0",
+            f"FROM bubblemap_holders WHERE token_address=? AND snapshot_time=? "
+            f"AND rank<=100 AND is_cex=0 AND is_contract=0{s3_sql}",
             (addr, latest)
         ).fetchall()
         old_rows = src.execute(
             "SELECT wallet_address, rank, hold_percentage, is_accumulating "
-            "FROM bubblemap_holders WHERE token_address=? AND snapshot_time=? "
-            "AND rank<=100 AND is_cex=0 AND is_contract=0",
+            f"FROM bubblemap_holders WHERE token_address=? AND snapshot_time=? "
+            f"AND rank<=100 AND is_cex=0 AND is_contract=0{s3_sql}",
             (addr, old_snap)
         ).fetchall()
         if not new_rows or not old_rows:
@@ -377,27 +320,27 @@ def migration_analysis(src, sumdb):
         sym = sym_map.get(addr, "")
 
         latest = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=?", (addr,)
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=?{s3_sql}", (addr,)
         ).fetchone()[0]
         if not latest:
             continue
 
         old7 = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?",
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
             (addr, d7)
         ).fetchone()[0]
         old14 = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?",
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
             (addr, d14)
         ).fetchone()[0]
 
         # V5: 24h/72h 快照
         old1 = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?",
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
             (addr, d1)
         ).fetchone()[0]
         old3 = src.execute(
-            "SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?",
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
             (addr, d3)
         ).fetchone()[0]
 
@@ -670,13 +613,26 @@ def liquidity_health(src, sumdb):
         addr = sym_addr.get(sym, "")
         if not addr:
             continue
-        # 最新一条
-        latest = src.execute(
+        # 最新干净池行情（避开假流动性巨池与零成交幽灵池）
+        cands = src.execute(
             "SELECT volume_24h, reserve_usd, buy_tx_pct, buys_24h, sells_24h, "
             "buyers_24h, sellers_24h, market_cap_usd, price_change_24h "
-            "FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 1",
+            "FROM gecko_market_data WHERE token_address=? ORDER BY scan_time DESC LIMIT 20",
             (addr,)
-        ).fetchone()
+        ).fetchall()
+        latest = None
+        if cands:
+            for cand in cands:
+                r_u = float(cand["reserve_usd"] or 0.0)
+                v_u = float(cand["volume_24h"] or 0.0)
+                if r_u > 5e7 and v_u < max(5000.0, r_u * 1e-4):
+                    continue
+                if v_u <= 0 and any(float(x["volume_24h"] or 0.0) > 0 for x in cands):
+                    continue
+                latest = cand
+                break
+            if latest is None:
+                latest = cands[0]
         if not latest:
             continue
         vol = latest["volume_24h"] or 0
@@ -1007,13 +963,27 @@ def ensure_token_history_table(sumdb):
     sumdb.commit()
 
 
-def calc_pnl_ratio(sumdb, addr):
-    """V5: 从 cost_basis_snapshots 计算庄家浮盈率"""
+def calc_pnl_ratio(sumdb, addr, chain: str = ""):
+    """V5: 从近 48h (北京时间) cost_basis_snapshots 计算庄家浮盈率；死快照一律返回 None"""
     try:
-        row = sumdb.execute(
-            "SELECT vwap, gecko_price FROM cost_basis_snapshots "
-            "WHERE token_address=? ORDER BY scan_time DESC LIMIT 1", (addr,)
-        ).fetchone()
+        import sys as _sys
+        from pathlib import Path as _Path
+        _rr = str(_Path(__file__).resolve().parent.parent)
+        if _rr not in _sys.path: _sys.path.insert(0, _rr)
+        from coverage_helper import bj_cutoff_str as _bj_cutoff, table_has_column as _thc
+        cutoff_48h = _bj_cutoff(48.0)
+        if chain and _thc(sumdb, "cost_basis_snapshots", "chain"):
+            row = sumdb.execute(
+                "SELECT vwap, gecko_price FROM cost_basis_snapshots "
+                "WHERE chain=? AND token_address=? AND scan_time >= ? ORDER BY scan_time DESC LIMIT 1",
+                (chain, addr, cutoff_48h),
+            ).fetchone()
+        else:
+            row = sumdb.execute(
+                "SELECT vwap, gecko_price FROM cost_basis_snapshots "
+                "WHERE token_address=? AND scan_time >= ? ORDER BY scan_time DESC LIMIT 1",
+                (addr, cutoff_48h),
+            ).fetchone()
         if not row or not row["vwap"] or row["vwap"] <= 0:
             return None
         return (row["gecko_price"] - row["vwap"]) / row["vwap"] * 100
@@ -1029,13 +999,25 @@ def evaluate_whale_divergence(price_chg_24h, top10_delta_24h):
     return 0
 
 
+
+def _hr_s3_valid_clause(conn) -> str:
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(bubblemap_holders)").fetchall()}
+    except Exception:
+        return ""
+    if "gecko_gate_reason" in cols:
+        return " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'"
+    return ""
+
+
 def load_double_track_metrics(src, addresses=None):
     """从 select.db 批量读取最新快照的浓度、大盘分、精英分"""
+    s3_sql = _hr_s3_valid_clause(src)
     result = {}
     if not addresses:
         try:
             # 兜底拉取所有有数据的代币地址
-            rows = src.execute("SELECT DISTINCT token_address FROM bubblemap_holders").fetchall()
+            rows = src.execute(f"SELECT DISTINCT token_address FROM bubblemap_holders WHERE 1=1{s3_sql}").fetchall()
             addresses = [r[0] for r in rows if r[0]]
         except Exception:
             return {}
@@ -1046,7 +1028,7 @@ def load_double_track_metrics(src, addresses=None):
         try:
             # 1. 查找该代币最新快照时间
             mx_row = src.execute(
-                "SELECT MAX(snapshot_time) as mx FROM bubblemap_holders WHERE token_address=?",
+                f"SELECT MAX(snapshot_time) as mx FROM bubblemap_holders WHERE token_address=?{s3_sql}",
                 (addr,)
             ).fetchone()
             if not mx_row or not mx_row[0]:
@@ -1054,7 +1036,7 @@ def load_double_track_metrics(src, addresses=None):
             mx = mx_row[0]
 
             # 2. 查询最新快照下的统计信息 (有复合索引极速)
-            rows = src.execute("""
+            rows = src.execute(f"""
                 SELECT 
                     SUM(CASE WHEN is_cex=0 AND is_dex=0 AND is_contract=0 THEN 1 ELSE 0 END) as real_user_count,
                     SUM(CASE WHEN is_accumulating=1 THEN 1 ELSE 0 END) as acc_count,
@@ -1062,7 +1044,7 @@ def load_double_track_metrics(src, addresses=None):
                     AVG(CASE WHEN is_cex=0 AND is_dex=0 AND is_contract=0
                               THEN acc_score ELSE NULL END) as macro_score
                 FROM bubblemap_holders
-                WHERE token_address=? AND snapshot_time=?
+                WHERE token_address=? AND snapshot_time=?{s3_sql}
             """, (addr, mx)).fetchone()
 
             if rows:
@@ -1132,8 +1114,12 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
         g_rows = conn_sel.execute("SELECT LOWER(token_address) as addr, reserve_usd, volume_24h FROM gecko_market_data WHERE scan_time >= datetime('now', '-3 days') ORDER BY scan_time DESC").fetchall()
         for g in g_rows:
             a = g["addr"]
+            r_u = float(g["reserve_usd"] or 0)
+            v_u = float(g["volume_24h"] or 0)
+            if r_u > 5e7 and v_u < max(5000.0, r_u * 1e-4):
+                continue
             if a and a not in gecko_fallback_map:
-                gecko_fallback_map[a] = {"reserve_usd": float(g["reserve_usd"] or 0), "volume_24h": float(g["volume_24h"] or 0)}
+                gecko_fallback_map[a] = {"reserve_usd": r_u, "volume_24h": v_u}
         conn_sel.close()
     except Exception as e:
         pass
@@ -1366,16 +1352,25 @@ def whale_behavior_alert(src, sumdb):
     if not acc_tokens:
         return ""
 
-    # ── 获取 cost_basis 数据 ──
+    # ── 获取 cost_basis 数据 (强制北京时间 48h 新鲜度门禁，严禁读 44d 死快照) ──
     cb_map = {}  # token_address -> {underwater_pct, vwap, gecko_price}
     try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _rr = str(_Path(__file__).resolve().parent.parent)
+        if _rr not in _sys.path: _sys.path.insert(0, _rr)
+        from coverage_helper import bj_cutoff_str as _bj_cutoff
+        cutoff_48h = _bj_cutoff(48.0)
         for r in sumdb.execute(
             "SELECT token_address, underwater_pct, vwap, gecko_price "
             "FROM cost_basis_snapshots "
-            "WHERE scan_time = (SELECT MAX(scan_time) FROM cost_basis_snapshots)"
+            "WHERE scan_time >= ? AND scan_time = ("
+            "    SELECT MAX(scan_time) FROM cost_basis_snapshots WHERE scan_time >= ?"
+            ")",
+            (cutoff_48h, cutoff_48h),
         ):
             cb_map[r["token_address"]] = {
-                "underwater_pct": r["underwater_pct"] or 0,
+                "underwater_pct": r["underwater_pct"] if r["underwater_pct"] is not None else None,
                 "vwap": r["vwap"] or 0,
                 "gecko_price": r["gecko_price"] or 0,
             }
@@ -1387,11 +1382,12 @@ def whale_behavior_alert(src, sumdb):
     STABLE_THRESHOLD = 0.01  # hold_amount 变化 < 1% 视为稳定
     MIN_STABLE_SNAPS = 3     # 至少连续 3 个稳定快照才算 DORMANT
 
+    s3_sql = _hr_s3_valid_clause(src)
     for addr, sym in acc_tokens.items():
         # ── 取最近 6 个快照 ──
         snaps = src.execute(
             "SELECT DISTINCT snapshot_time FROM bubblemap_holders "
-            "WHERE token_address = ? ORDER BY snapshot_time DESC LIMIT 6",
+            f"WHERE token_address = ?{s3_sql} ORDER BY snapshot_time DESC LIMIT 6",
             (addr,)
         ).fetchall()
         if len(snaps) < 2:
@@ -1405,13 +1401,13 @@ def whale_behavior_alert(src, sumdb):
             "SELECT wallet_address, hold_amount, acc_score, buy_cnt, sell_cnt, "
             "       dex_ratio, hold_percentage "
             "FROM bubblemap_holders "
-            "WHERE token_address = ? AND snapshot_time = ? AND is_accumulating = 1",
+            f"WHERE token_address = ? AND snapshot_time = ? AND is_accumulating = 1{s3_sql}",
             (addr, latest_snap)
         ).fetchall()
         prev_rows = src.execute(
             "SELECT wallet_address, hold_amount "
             "FROM bubblemap_holders "
-            "WHERE token_address = ? AND snapshot_time = ? AND is_accumulating = 1",
+            f"WHERE token_address = ? AND snapshot_time = ? AND is_accumulating = 1{s3_sql}",
             (addr, prev_snap)
         ).fetchall()
 
@@ -1429,7 +1425,7 @@ def whale_behavior_alert(src, sumdb):
         
         hist_rows = src.execute(
             f"SELECT wallet_address, snapshot_time, hold_amount FROM bubblemap_holders "
-            f"WHERE token_address = ? AND snapshot_time IN ({placeholders}) AND is_accumulating = 1",
+            f"WHERE token_address = ? AND snapshot_time IN ({placeholders}) AND is_accumulating = 1{s3_sql}",
             [addr] + snap_times
         ).fetchall()
         
@@ -1482,14 +1478,14 @@ def whale_behavior_alert(src, sumdb):
 
         # ── DORMANT 统计 ──
         cb = cb_map.get(addr, {})
-        underwater = cb.get("underwater_pct", 0)
+        underwater = cb.get("underwater_pct")
         vwap = cb.get("vwap", 0)
         price = cb.get("gecko_price", 0)
 
-        # 信念评级
+        # 信念评级（underwater 缺失时严禁默认填 0 误判）
         dormant_rate = dormant_count / max(acc_count, 1)
         avg_stable = total_stable_snaps / max(dormant_count, 1)
-        if dormant_rate >= 0.8 and underwater >= 80:
+        if underwater is not None and dormant_rate >= 0.8 and underwater >= 80:
             conviction = "💎套牢不割"
         elif dormant_rate >= 0.7:
             conviction = "🔒强锁仓"
@@ -1548,10 +1544,11 @@ def whale_behavior_alert(src, sumdb):
         ]
         for d in high_conviction[:20]:
             vwap_ratio = f"{d['vwap']/d['price']:.1f}x" if d["price"] > 0 and d["vwap"] > 0 else "—"
+            uw_disp = f"{d['underwater']:.0f}%" if d['underwater'] is not None else "NOT_EVALUATED"
             lines.append(
                 f"| {d['symbol']} | {d['acc_count']} | {d['dormant_count']} "
                 f"| {d['dormant_rate']:.0f}% | {d['avg_stable']:.1f} "
-                f"| {d['underwater']:.0f}% | {vwap_ratio} | {d['conviction']} |"
+                f"| {uw_disp} | {vwap_ratio} | {d['conviction']} |"
             )
         lines.append("")
 
@@ -1574,6 +1571,7 @@ def hop2_analysis(src, sumdb):
     total_with_hop2 = 0
     total_tokens = len(tokens)
 
+    s3_sql = _hr_s3_valid_clause(src)
     for t in tokens:
         addr = t["token_address"]
         sym = t["token_symbol"] or "?"
@@ -1581,13 +1579,13 @@ def hop2_analysis(src, sumdb):
 
         # 快速查出最新快照时间
         mx_row = src.execute(
-            "SELECT MAX(snapshot_time) as mx FROM bubblemap_holders WHERE token_address=?", (addr,)
+            f"SELECT MAX(snapshot_time) as mx FROM bubblemap_holders WHERE token_address=?{s3_sql}", (addr,)
         ).fetchone()
         if not mx_row or not mx_row[0]:
             continue
         mx = mx_row[0]
 
-        row = src.execute("""
+        row = src.execute(f"""
             SELECT
                 COUNT(*)                                                              AS total_holders,
                 COALESCE(SUM(is_accumulating), 0)                                     AS acc_count,
@@ -1608,7 +1606,7 @@ def hop2_analysis(src, sumdb):
                 AVG(CASE WHEN is_accumulating = 1 THEN dex_ratio_hop2 END)            AS hop2_avg
             FROM bubblemap_holders
             WHERE token_address = ?
-              AND snapshot_time = ?
+              AND snapshot_time = ?{s3_sql}
         """, [addr, mx]).fetchone()
 
         if not row or (row["total_holders"] or 0) == 0:
@@ -1632,33 +1630,16 @@ def hop2_analysis(src, sumdb):
             ORDER BY scan_time LIMIT 1
         """, [addr]).fetchone()
         if first:
-            sig_date = first[0][:19]
+            sig_date = first[0][:19].replace("T", " ").split("+")[0]
             try:
-                from datetime import datetime as _dt2, timedelta as _td
+                from datetime import datetime as _dt2
                 sd = _dt2.strptime(sig_date, "%Y-%m-%d %H:%M:%S")
-                p0 = src.execute(
-                    "SELECT price_usd FROM gecko_market_data "
-                    "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-                    "ORDER BY scan_time LIMIT 1", (addr, sig_date)
-                ).fetchone()
-                if p0 and p0[0] > 0:
-                    entry = p0[0]
-                    d7 = (sd + _td(days=7)).strftime("%Y-%m-%d %H:%M:%S")
-                    p7 = src.execute(
-                        "SELECT price_usd FROM gecko_market_data "
-                        "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-                        "ORDER BY scan_time LIMIT 1", (addr, d7)
-                    ).fetchone()
-                    if p7:
-                        ret_7d = (p7[0] - entry) / entry * 100
-                    d14 = (sd + _td(days=14)).strftime("%Y-%m-%d %H:%M:%S")
-                    p14 = src.execute(
-                        "SELECT price_usd FROM gecko_market_data "
-                        "WHERE token_address=? AND scan_time>=? AND price_usd>0 "
-                        "ORDER BY scan_time LIMIT 1", (addr, d14)
-                    ).fetchone()
-                    if p14:
-                        ret_14d = (p14[0] - entry) / entry * 100
+                gecko_min_t, _ = get_gecko_window_bounds(src)
+                h_res = resolve_signal_backtest_prices(
+                    src, sumdb, addr, sym, sd, gecko_min_time=gecko_min_t
+                )
+                ret_7d = h_res["ret_7d"]
+                ret_14d = h_res["ret_14d"]
             except Exception:
                 pass
 
@@ -2027,12 +2008,16 @@ def main():
 
 # ── 模块 8: 合约信号总览 (v6 新增) ──
 def futures_analysis(src, sumdb):
-    """从 futures_snapshots 读取最新合约 data, 与 meta 交叉分析"""
+    """从 futures_snapshots 读取最新完整合约批次 data, 与 meta 交叉分析"""
     try:
-        ft_rows = src.execute("""
-            SELECT * FROM futures_snapshots
-            WHERE scan_time = (SELECT MAX(scan_time) FROM futures_snapshots)
-        """).fetchall()
+        from futures_helper import get_full_futures_scan_time
+        latest_ft = get_full_futures_scan_time(src, "futures_snapshots")
+        if not latest_ft:
+            return None
+        ft_rows = src.execute(
+            "SELECT * FROM futures_snapshots WHERE scan_time = ?",
+            (latest_ft,),
+        ).fetchall()
     except Exception:
         return None
 
@@ -2120,7 +2105,9 @@ def l3_gate_status(out_db_path=None) -> str:
         conn.row_factory = sqlite3.Row
         c = conn.cursor()
         
-        hist = c.execute("SELECT * FROM backtest_run_history ORDER BY run_time DESC LIMIT 1").fetchone()
+        hist_cols = {r[1] for r in c.execute("PRAGMA table_info(backtest_run_history)").fetchall()}
+        hist_order = "run_time DESC" if "run_time" in hist_cols else "rowid DESC"
+        hist = c.execute(f"SELECT * FROM backtest_run_history ORDER BY {hist_order} LIMIT 1").fetchone()
         decisions = c.execute("SELECT * FROM signal_decision_result WHERE split_type='Time_Holdout'").fetchall()
         
         # C8: 提取特征与漂移的独立细分个数
@@ -2128,20 +2115,26 @@ def l3_gate_status(out_db_path=None) -> str:
         coverage_fail = c.execute("SELECT COUNT(*) FROM asset_identity WHERE identity_pass=0 AND reason_code IN ('insufficient_post_history_coverage', 'history_gap_too_large')").fetchone()[0]
         drift_conflict = c.execute("SELECT COUNT(*) FROM asset_identity WHERE identity_conflict=1").fetchone()[0]
         
-        # 提取 manifest (C7)
-        manifest = c.execute("SELECT * FROM run_manifest ORDER BY run_time DESC LIMIT 1").fetchone()
+        # 提取 manifest (C7) — 兼容实盘 as_of_utc 与测试 run_time 两种 Schema
+        rm_cols = {r[1] for r in c.execute("PRAGMA table_info(run_manifest)").fetchall()}
+        rm_order = "run_time DESC" if "run_time" in rm_cols else ("as_of_utc DESC" if "as_of_utc" in rm_cols else "rowid DESC")
+        manifest = c.execute(f"SELECT * FROM run_manifest ORDER BY {rm_order} LIMIT 1").fetchone()
         
         conn.close()
         
+        manifest_text = ""
+        if manifest:
+            m_dict = dict(manifest)
+            if m_dict.get('git_commit') or m_dict.get('output_table_hash'):
+                manifest_text = f" | **可审计 Git**: `{m_dict.get('git_commit', 'N/A')}` | **数据表 Hash**: `{m_dict.get('output_table_hash', 'N/A')}`"
+            else:
+                manifest_text = f" | **Run ID**: `{m_dict.get('run_id', 'N/A')}` | **As-Of**: `{m_dict.get('as_of_utc', 'N/A')}`"
+
         if not hist:
-            return "## 🛡️ 模块 0: Launch Path 验证系统\n\n> ⚠ 尚无历史回测记录，准入状态: **DENIED**\n"
+            return f"## 🛡️ 模块 0: Launch Path 验证系统\n\n> ⚠ 尚无历史回测记录 (身份门控剔除: 池缺失={pool_missing}, 覆盖不足={coverage_fail}, 冲突={drift_conflict}{manifest_text})，准入状态: **DENIED**\n"
             
         b_count = sum(1 for r in decisions if r['path_label'] == 'B_triggered')
         unique_ids = len(set((r['chain'], r['token_address'], r['pool_address']) for r in decisions if r['path_label'] == 'B_triggered'))
-        
-        manifest_text = ""
-        if manifest:
-            manifest_text = f" | **可审计 Git**: `{manifest['git_commit']}` | **数据表 Hash**: `{manifest['output_table_hash']}`"
             
         lines = [
             "## 🛡️ 模块 0: Launch Path 验证系统与 L3 生产准入风控\n",

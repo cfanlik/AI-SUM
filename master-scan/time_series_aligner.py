@@ -10,6 +10,13 @@ import json
 import statistics
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
+import sys as _sys
+from pathlib import Path as _Path
+if str(_Path(__file__).resolve().parent.parent) not in _sys.path:
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
+from bj_time import BJ_TZ, ensure_beijing_tz
+from coverage_helper import compute_flow_coverage, has_flow_field as _has_flow_field
+ensure_beijing_tz()
 from typing import Optional
 
 import config, db_loader
@@ -69,6 +76,8 @@ class SnapshotDiff:
     institutional_hold_v8: float = 0.0   # 机构控盘率(%) — 100进制
     hidden_whale_count: int = 0          # 隐庄数量
     dex_verified_pct: float = 0.0        # DEX真金率(%) — 100进制
+    flow_coverage: float = 1.0           # 真实用户 buy_amt_usd>0 覆盖率 [0,1]
+    has_flow_field: bool = False         # True 表示输入包含真实 buy_amt_usd 键
 
 
 @dataclass
@@ -100,11 +109,12 @@ def _parse_time(t: str) -> datetime:
     """将快照时间字符串解析为 datetime（尝试多种格式）。"""
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%d"):
         try:
-            return datetime.strptime(t, fmt).replace(tzinfo=timezone.utc)
+            return datetime.strptime(t, fmt).replace(tzinfo=BJ_TZ)
         except ValueError:
             continue
     # fallback ISO
-    return datetime.fromisoformat(t.replace("Z", "+00:00"))
+    dt = datetime.fromisoformat(t.replace("Z", "+00:00"))
+    return dt.astimezone(BJ_TZ) if dt.tzinfo else dt.replace(tzinfo=BJ_TZ)
 
 
 def _hours_between(t_old: str, t_new: str) -> float:
@@ -243,6 +253,8 @@ def compute_snapshot_diff(
             dex_verified_count += 1
 
     dex_pct = (dex_verified_count / max(acc_count_new, 1)) * 100.0
+    _has_ff = _has_flow_field(holders_new) if holders_new else False
+    _flow_cov = compute_flow_coverage(holders_new)
 
     return SnapshotDiff(
         chain=chain,
@@ -276,6 +288,8 @@ def compute_snapshot_diff(
         institutional_hold_v8=round(inst_hold, 2),
         hidden_whale_count=hidden_whales,
         dex_verified_pct=round(dex_pct, 2),
+        flow_coverage=_flow_cov,
+        has_flow_field=_has_ff,
     )
 
 
@@ -329,8 +343,8 @@ def build_time_series(
         if use_cache:
             cached = db_loader.load_diff_cache(conn, chain, addr, t_new, t_old)
 
-        if cached:
-            # 反序列化缓存（简单 dict，不需要完整 dataclass）
+        if cached and "flow_coverage" in cached:
+            # 反序列化缓存（旧缓存缺 flow_coverage 时强制重算）
             diff = SnapshotDiff(**{
                 k: v for k, v in cached.items()
                 if k in SnapshotDiff.__dataclass_fields__

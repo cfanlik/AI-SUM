@@ -61,6 +61,8 @@ class UnifiedResult:
     mcap_liq_ratio: float = 0.0
     lp_usd: float = 0.0
     vl_ratio: float = 0.0
+    flow_coverage: float = 1.0
+    sample_gate: str = "PASS"
 
 
 def evaluate(
@@ -93,46 +95,53 @@ def evaluate(
     r.mcap_liq_ratio = market.get("mcap_liq_ratio", 0)
     r.lp_usd = market.get("pool_lp_usd") or 0 or 0
     r.vl_ratio = market.get("vl_ratio", 0)
+    r.flow_coverage = float(diamond.get("flow_coverage", 1.0))
+    r.sample_gate = diamond.get("sample_gate", "PASS")
+    _low_cov_gated = r.flow_coverage < float(getattr(config, "MIN_FLOW_COVERAGE", 0.50))
+    if _low_cov_gated:
+        r.sample_gate = "INSUFFICIENT_FLOW_COVERAGE"
+        r.triggered.append(f"G0(INSUFFICIENT_FLOW_COVERAGE={r.flow_coverage:.1%})")
 
     # ── 门控: G1 DEX 质量门 ──
     dex_gated = (r.dex_verified_pct < config.MIN_SIGNAL_DEX_PCT
                  and not diamond.get("triggered"))
 
-    # ── ACC 维度 ──
+    # ── ACC 维度（低流水覆盖率新币强制抑制正向 ACC 信号）──
     acc_hit = 0
-    if diamond.get("triggered"):
-        acc_hit += WEIGHTS["A1"]
-        r.triggered.append("A1(DIAMOND)")
-        r.signal_details["A1"] = diamond
+    if not _low_cov_gated:
+        if diamond.get("triggered"):
+            acc_hit += WEIGHTS["A1"]
+            r.triggered.append("A1(DIAMOND)")
+            r.signal_details["A1"] = diamond
 
-    if not dex_gated:
-        if a2.get("triggered"):
-            acc_hit += WEIGHTS["A2"]
-            r.triggered.append(f"A2({a2.get('level','')})")
-            r.signal_details["A2"] = a2
-        if a3.get("triggered"):
-            acc_hit += WEIGHTS["A3"]
-            r.triggered.append(f"A3({a3.get('level','')})")
-            r.signal_details["A3"] = a3
+        if not dex_gated:
+            if a2.get("triggered"):
+                acc_hit += WEIGHTS["A2"]
+                r.triggered.append(f"A2({a2.get('level','')})")
+                r.signal_details["A2"] = a2
+            if a3.get("triggered"):
+                acc_hit += WEIGHTS["A3"]
+                r.triggered.append(f"A3({a3.get('level','')})")
+                r.signal_details["A3"] = a3
 
-    if cex.get("a4", {}).get("triggered"):
-        acc_hit += WEIGHTS["A4"]
-        r.triggered.append("A4(CEX流出)")
-        r.signal_details["A4"] = cex["a4"]
+        if cex.get("a4", {}).get("triggered"):
+            acc_hit += WEIGHTS["A4"]
+            r.triggered.append("A4(CEX流出)")
+            r.signal_details["A4"] = cex["a4"]
 
-    # 🔗 外挂注入: A5 DEX LP 强庄做市信号 (A5, 4分)
-    try:
-        import sys
-        if "/opt/select-coin" not in sys.path:
-            sys.path.insert(0, "/opt/select-coin")
-        from onchain import dex_pool_analyzer
-        lp_signals = dex_pool_analyzer.generate_resonance_signals(r.chain, r.token_address, r.pool_address)
-        if lp_signals.get("A5_triggered"):
-            acc_hit += WEIGHTS["A5"]
-            r.triggered.append("A5(DEX LP注入)")
-            r.signal_details["A5"] = lp_signals["metrics"]
-    except Exception as e:
-        pass
+        # 🔗 外挂注入: A5 DEX LP 强庄做市信号 (A5, 4分)
+        try:
+            import sys
+            if "/opt/select-coin" not in sys.path:
+                sys.path.insert(0, "/opt/select-coin")
+            from onchain import dex_pool_analyzer
+            lp_signals = dex_pool_analyzer.generate_resonance_signals(r.chain, r.token_address, r.pool_address)
+            if lp_signals.get("A5_triggered"):
+                acc_hit += WEIGHTS["A5"]
+                r.triggered.append("A5(DEX LP注入)")
+                r.signal_details["A5"] = lp_signals["metrics"]
+        except Exception as e:
+            pass
 
     r.acc_score = round(acc_hit / ACC_TOTAL * 100, 1)
 
@@ -231,7 +240,7 @@ def evaluate(
 
 
 def _determine_verdict(r: UnifiedResult, diamond: dict) -> str:
-    if diamond.get("triggered"):
+    if diamond.get("triggered") and getattr(r, "flow_coverage", 1.0) >= float(getattr(config, "MIN_FLOW_COVERAGE", 0.50)):
         return "DIAMOND"
     # D3(被动漂移) + S1(极端集中度) 联合触发 → 庄控出货
     has_d3 = "D3" in r.signal_details

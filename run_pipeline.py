@@ -6,6 +6,14 @@ AI-SUM 串行流水线调度器 (v6.0 新鲜度门禁与防重入锁增强版)
 2. 前置新鲜度门禁 (Staleness Gate) 拦截无新批次的无效全量重算
 3. 保证同一时间仅有一个任务在跑，上游事件驱动与固定 cron 保底协同
 """
+import os as _os, sys as _sys
+_AS_ROOT = _os.path.dirname(_os.path.abspath(__file__))
+if _os.path.basename(_AS_ROOT) != 'AI-SUM' and _os.path.exists(_os.path.join(_os.path.dirname(_AS_ROOT), 'bj_time.py')):
+    _AS_ROOT = _os.path.dirname(_AS_ROOT)
+if _AS_ROOT not in _sys.path:
+    _sys.path.insert(0, _AS_ROOT)
+from bj_time import ensure_beijing_tz as _ensure_bj_tz
+_ensure_bj_tz()
 import subprocess
 import time
 import sys
@@ -15,7 +23,13 @@ import json
 import sqlite3
 import argparse
 
+# 容错步骤集合：即使外部网络偶发抖动失败，也不阻塞主报告流水线
+OPTIONAL_STEPS = {"futures-collect", "alpha-oi-scan"}
+
+_BINANCE_FUTURES_SCRIPT = os.environ.get("BINANCE_FUTURES_SCRIPT", "/opt/select-coin/futures/binance_futures.py")
+
 STEPS = [
+    ("futures-collect", [sys.executable, _BINANCE_FUTURES_SCRIPT]),
     ("master-scan", ["python3", "master-scan/run.py"]),
     ("opus-scan", ["python3", "opus-scan/run.py", "--offline"]),
     ("unified-scan", ["python3", "unified-scan/run.py", "--offline"]),
@@ -24,10 +38,12 @@ STEPS = [
     ("meta-verdict", ["python3", "meta-verdict/run.py"]),
     ("history-report", ["python3", "meta-verdict/history_report.py"]),
     ("materialize-surge", ["python3", "meta-verdict/materialize_surge.py"]),
-    ("anomaly-surge-report", ["python3", "meta-verdict/anomaly_surge_report.py"])
+    ("anomaly-surge-report", ["python3", "meta-verdict/anomaly_surge_report.py"]),
+    ("alpha-oi-scan", ["python3", "alpha_oi_scan/alpha_filter.py"]),
 ]
 
 LOCK_FILE = "/tmp/ai_sum_pipeline.lock"
+FAST_DERIV_LOCK = "/tmp/ai_sum_fast_deriv.lock"
 
 def acquire_lock():
     """获取进程级排他文件锁，非阻塞模式。"""
@@ -65,16 +81,28 @@ def check_stale_gate(root_dir: str, force: bool = False):
     # 2. 查最新 batch_id (利用主键倒序索引极速查询)
     latest_batch_id = ""
     latest_snap_time = ""
+    conn = None
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("PRAGMA query_only=ON")
         c = conn.cursor()
-        c.execute("SELECT batch_id, snapshot_time FROM bubblemap_holders ORDER BY id DESC LIMIT 1")
+        # 子查询先 O(1) 获取最大主键 id 再回表，免疫 sqlite_stat1 统计偏移导致退化扫索引
+        c.execute(
+            "SELECT batch_id, snapshot_time FROM bubblemap_holders "
+            "WHERE id = (SELECT MAX(id) FROM bubblemap_holders)"
+        )
         row = c.fetchone()
         conn.close()
+        conn = None
         if row and row[0]:
             latest_batch_id = row[0]
             latest_snap_time = row[1]
     except Exception as e:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         print(f"[STALE-GATE] ⚠️ 读取最新批次异常: {e}，放行流水线")
         return True, "query_error", ""
 
@@ -120,6 +148,36 @@ def record_processed_batch(root_dir: str, batch_id: str, snap_time: str, status:
     except Exception as e:
         print(f"[STALE-GATE] 写入批次记录异常: {e}")
 
+
+def trigger_post_pipeline_hooks(batch_id: str, snap_time: str, total_elapsed: float, source: str):
+    """流水线全部成功后的非阻塞进度跟踪与跨节点同步钩子。"""
+    track_script = "/opt/scripts/track_pipeline_status.py"
+    if os.path.exists(track_script):
+        try:
+            subprocess.run(
+                [sys.executable, track_script, "--batch", str(batch_id), "--snapshot-time", str(snap_time),
+                 "--elapsed", f"{total_elapsed:.1f}", "--source", str(source)],
+                timeout=30,
+                check=False,
+            )
+        except Exception as e:
+            print(f"[POST-HOOK] 进度跟踪脚本异常 (非阻塞): {e}")
+
+    sync_script = "/opt/scripts/sync_to_vpsc.py"
+    if os.environ.get("AI_SUM_SINGLE_NODE", "").lower() in ("1", "true", "yes") or os.path.exists("/opt/scripts/vpsc_independent.lock"):
+        print("[POST-HOOK] 本机为独立单节点 (VPS-C)，跳过 sync_to_vpsc.py")
+    elif os.path.exists(sync_script):
+        try:
+            subprocess.Popen(
+                [sys.executable, sync_script, "--trigger", f"pipeline:{batch_id}"],
+                stdout=open("/opt/select-coin/logs/vpsc_sync.log", "a", encoding="utf-8"),
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            print("[POST-HOOK] 已异步触发 sync_to_vpsc.py")
+        except Exception as e:
+            print(f"[POST-HOOK] 异步同步触发异常 (非阻塞): {e}")
+
 def run_pipeline(force: bool = False, source: str = "auto"):
     root_dir = os.path.dirname(os.path.abspath(__file__))
     log_dir = os.path.join(root_dir, "log")
@@ -159,23 +217,30 @@ def run_pipeline(force: bool = False, source: str = "auto"):
 
                 step_start = time.time()
                 try:
+                    step_timeout = 900 if name == "futures-collect" else None
                     res = subprocess.run(
                         cmd,
                         cwd=root_dir,
                         stdout=log_file,
                         stderr=log_file,
+                        timeout=step_timeout,
                         check=True
                     )
                     elapsed = time.time() - step_start
                     print(f"成功 ({elapsed:.1f}s)")
                     log_file.write(f"[{name}] SUCCESS. Elapsed: {elapsed:.1f}s\n")
-                except subprocess.CalledProcessError as e:
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                    rc = getattr(e, "returncode", -1)
                     elapsed = time.time() - step_start
-                    print(f"失败! ({elapsed:.1f}s)")
-                    log_file.write(f"[{name}] FAILED. Exit code: {e.returncode}. Elapsed: {elapsed:.1f}s\n")
-                    print(f"❌ 流水线在步骤 [{name}] 中断。退出码: {e.returncode}。请检查 {pipeline_log} 日志。")
-                    record_processed_batch(root_dir, current_batch, current_snap_time, status=f"failed_at_{name}")
-                    sys.exit(e.returncode)
+                    if name in OPTIONAL_STEPS:
+                        print(f"⚠️ 可选步骤警告 ({elapsed:.1f}s) - 外部接口波动，降级放行")
+                        log_file.write(f"[{name}] WARNING (Optional step). Exit code: {rc}. Elapsed: {elapsed:.1f}s\n")
+                    else:
+                        print(f"失败! ({elapsed:.1f}s)")
+                        log_file.write(f"[{name}] FAILED. Exit code: {rc}. Elapsed: {elapsed:.1f}s\n")
+                        print(f"❌ 流水线在步骤 [{name}] 中断。退出码: {rc}。请检查 {pipeline_log} 日志。")
+                        record_processed_batch(root_dir, current_batch, current_snap_time, status=f"failed_at_{name}")
+                        sys.exit(rc if isinstance(rc, int) and rc != 0 else 1)
                 except Exception as e:
                     elapsed = time.time() - step_start
                     print(f"异常! ({elapsed:.1f}s)")
@@ -191,6 +256,7 @@ def run_pipeline(force: bool = False, source: str = "auto"):
 
             # 4. 记录本次成功处理的批次
             record_processed_batch(root_dir, current_batch, current_snap_time, status="success")
+            trigger_post_pipeline_hooks(current_batch, current_snap_time, total_elapsed, source)
 
     finally:
         # 释放排他文件锁
@@ -200,10 +266,60 @@ def run_pipeline(force: bool = False, source: str = "auto"):
         except Exception:
             pass
 
+def run_fast_deriv(root_dir: str, source: str = "fast-deriv") -> int:
+    """2h 衍生品快扫轻量路径：仅刷新第11屏 alpha_oi_daily_tracking，不影响全量 last_processed_batch.json。"""
+    lock_fd = None
+    try:
+        lock_fd = os.open(FAST_DERIV_LOCK, os.O_CREAT | os.O_RDWR)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        print(f"[FAST-DERIV] 已有快扫任务在运行中，跳过并发重入 (source={source})")
+        return 0
+
+    log_dir = os.path.join(root_dir, "log")
+    os.makedirs(log_dir, exist_ok=True)
+    t0 = time.time()
+    try:
+        env = os.environ.copy()
+        env["TZ"] = "Asia/Shanghai"
+        res = subprocess.run(
+            [sys.executable, "alpha_oi_scan/alpha_filter.py"],
+            cwd=root_dir,
+            env=env,
+            timeout=180,
+            check=True,
+        )
+        try:
+            subprocess.run(
+                [sys.executable, "alpha_oi_scan/leverage_crash_radar.py", "--calibrate", "--persist"],
+                cwd=root_dir,
+                env=env,
+                timeout=180,
+                check=True,
+            )
+        except Exception as _lcr_err:
+            print(f"[FAST-DERIV] ⚠️ 看板 D 校准与轨迹落盘异常（不阻断 alpha_filter）: {_lcr_err}")
+        print(f"[FAST-DERIV] ✓ 2h 衍生品快扫完成 (elapsed={time.time() - t0:.1f}s, source={source})")
+        return int(res.returncode)
+    except Exception as e:
+        print(f"[FAST-DERIV] ❌ 2h 快扫失败 ({time.time() - t0:.1f}s): {e}")
+        return 1
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AI-SUM 串行流水线调度器")
     parser.add_argument("--force", action="store_true", help="强制执行流水线，忽略新鲜度门禁")
+    parser.add_argument("--fast-deriv", action="store_true", help="2h 衍生品快扫模式（仅刷新 alpha_oi_daily_tracking）")
     parser.add_argument("--source", type=str, default="auto", help="触发源标识 (如 select-coin-hook, cron, manual)")
     args = parser.parse_args()
 
+    if args.fast_deriv:
+        sys.exit(run_fast_deriv(_AS_ROOT, source=args.source))
     run_pipeline(force=args.force, source=args.source)

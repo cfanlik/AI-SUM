@@ -108,7 +108,13 @@ class AnomalyAnalyzer:
     def load_tokens_pools_and_meta(self):
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
-        query = "SELECT DISTINCT token_address, 'bsc' as chain FROM bubblemap_holders"
+        import sys as _sys
+        from pathlib import Path as _Path
+        _rr = str(_Path(__file__).resolve().parent.parent)
+        if _rr not in _sys.path: _sys.path.insert(0, _rr)
+        from coverage_helper import s3_valid_clause as _s3_valid_clause
+        _s3_sql = _s3_valid_clause(conn)
+        query = f"SELECT DISTINCT token_address, 'bsc' as chain FROM bubblemap_holders WHERE 1=1{_s3_sql}"
         cursor.execute(query)
         tokens = cursor.fetchall()
         
