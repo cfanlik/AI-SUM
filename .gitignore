@@ -46,3 +46,4 @@ log/last_processed_batch.json
 log/*.gz
 log/*.log-*
 log/*.backup
+data/scheduler_state.json

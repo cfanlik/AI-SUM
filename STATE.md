@@ -6,7 +6,7 @@
 
 - **2026-12-28 工程门禁基线 (`075f260`)**: 新增纯标准库离线 `ci-gate.yml`（主回归 8 组 + 独立进程 `test_opus_distribution.py`）与中文 PR 模板（未触碰 `log/`）。
 - **`VPS-B` (`13.140.249.133`, 中短期开发)**: `dev` 最新部署（运行 `/opt/AI-SUM` 与 5 项 crontab）。
-- **`VPS-C` (`154.51.60.56`, 长期运行核心)**: 已于 `2026-12-28` 切换为唯一运行节点（基线 `master@6d4b1b6`，5 项错峰 `nice` cron 统一走 `/opt/select-coin/.venv/bin/python3` 与 `AI_SUM_SINGLE_NODE=1`）；**`VPS-A`** 永久弃用。
+- **`VPS-C` (`154.51.60.56`, 长期运行核心)**: 已于 `2026-12-28` 切换为唯一运行节点（基线 `master@6d4b1b6`，仓内 `config/schedules.json` + `scheduler.py` (`ai-sum-scheduler.service`) 替代 `crontab`，统一走 `/opt/select-coin/.venv/bin/python3` 与 `AI_SUM_SINGLE_NODE=1`）；**`VPS-A`** 永久弃用。
 
 ## 2. 2026-12-27 P0+P1 报告去失真与覆盖率门禁整改
 - **P0-B 全链路新池流水覆盖率门禁 (`coverage_helper.py`, `master-scan`, `unified-scan`, `meta-verdict`)**:

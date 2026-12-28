@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "timezone": "Asia/Shanghai",
+  "tick_seconds": 15,
+  "state_file": "data/scheduler_state.json",
+  "lock_file": "/tmp/ai_sum_scheduler.lock",
+  "default_env": {
+    "AI_SUM_SINGLE_NODE": "1",
+    "TZ": "Asia/Shanghai"
+  },
+  "tasks": [
+    {
+      "id": "report_cleaner",
+      "name": "历史报告滚动清理",
+      "enabled": true,
+      "mode": "daily",
+      "times": ["01:00"],
+      "script": "report_cleaner.py",
+      "args": [],
+      "log_file": "log/cleaner.log",
+      "timeout_sec": 300,
+      "stale_hours": 30
+    },
+    {
+      "id": "anomaly_watch",
+      "name": "突发异动与伪流动性专报",
+      "enabled": true,
+      "mode": "daily",
+      "times": ["00:45", "06:45", "12:45", "18:45"],
+      "script": "anomaly_watch/run.py",
+      "args": [],
+      "log_file": "log/anomaly.log",
+      "timeout_sec": 900,
+      "stale_hours": 8
+    },
+    {
+      "id": "weekly_report",
+      "name": "周度复盘报告",
+      "enabled": true,
+      "mode": "weekly",
+      "weekday": 6,
+      "times": ["01:30"],
+      "script": "meta-verdict/weekly_report.py",
+      "args": ["--type", "weekly"],
+      "log_file": "log/weekly.log",
+      "timeout_sec": 900,
+      "stale_hours": 0
+    },
+    {
+      "id": "monthly_report",
+      "name": "月度复盘报告",
+      "enabled": true,
+      "mode": "monthly",
+      "day": 1,
+      "times": ["02:00"],
+      "script": "meta-verdict/weekly_report.py",
+      "args": ["--type", "monthly"],
+      "log_file": "log/weekly.log",
+      "timeout_sec": 1200,
+      "stale_hours": 0
+    },
+    {
+      "id": "fast_deriv",
+      "name": "2h 衍生品快扫",
+      "enabled": true,
+      "mode": "hourly_at",
+      "every_hours": 2,
+      "minute": 25,
+      "script": "run_pipeline.py",
+      "args": ["--fast-deriv", "--source", "scheduler"],
+      "log_file": "log/fast_deriv.log",
+      "timeout_sec": 600,
+      "stale_hours": 3
+    }
+  ]
+}

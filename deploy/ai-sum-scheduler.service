@@ -1,0 +1,23 @@
+[Unit]
+Description=AI-SUM Declarative Analysis Scheduler
+After=network-online.target select-coin.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/AI-SUM
+Environment="TZ=Asia/Shanghai"
+Environment="AI_SUM_SINGLE_NODE=1"
+ExecStart=/opt/select-coin/.venv/bin/python3 /opt/AI-SUM/scheduler.py
+Restart=always
+RestartSec=10
+CPUWeight=50
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryHigh=450M
+MemoryMax=750M
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
