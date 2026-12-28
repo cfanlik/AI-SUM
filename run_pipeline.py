@@ -30,16 +30,16 @@ _BINANCE_FUTURES_SCRIPT = os.environ.get("BINANCE_FUTURES_SCRIPT", "/opt/select-
 
 STEPS = [
     ("futures-collect", [sys.executable, _BINANCE_FUTURES_SCRIPT]),
-    ("master-scan", ["python3", "master-scan/run.py"]),
-    ("opus-scan", ["python3", "opus-scan/run.py", "--offline"]),
-    ("unified-scan", ["python3", "unified-scan/run.py", "--offline"]),
-    ("bigcoin", ["python3", "bigcoin/run.py"]),
+    ("master-scan", [sys.executable, "master-scan/run.py"]),
+    ("opus-scan", [sys.executable, "opus-scan/run.py", "--offline"]),
+    ("unified-scan", [sys.executable, "unified-scan/run.py", "--offline"]),
+    ("bigcoin", [sys.executable, "bigcoin/run.py"]),
     # Phase 0-A/C2 下线: 原依赖已删除的 GMGN gmgn_avg_price 均价数据
-    ("meta-verdict", ["python3", "meta-verdict/run.py"]),
-    ("history-report", ["python3", "meta-verdict/history_report.py"]),
-    ("materialize-surge", ["python3", "meta-verdict/materialize_surge.py"]),
-    ("anomaly-surge-report", ["python3", "meta-verdict/anomaly_surge_report.py"]),
-    ("alpha-oi-scan", ["python3", "alpha_oi_scan/alpha_filter.py"]),
+    ("meta-verdict", [sys.executable, "meta-verdict/run.py"]),
+    ("history-report", [sys.executable, "meta-verdict/history_report.py"]),
+    ("materialize-surge", [sys.executable, "meta-verdict/materialize_surge.py"]),
+    ("anomaly-surge-report", [sys.executable, "meta-verdict/anomaly_surge_report.py"]),
+    ("alpha-oi-scan", [sys.executable, "alpha_oi_scan/alpha_filter.py"]),
 ]
 
 LOCK_FILE = "/tmp/ai_sum_pipeline.lock"
