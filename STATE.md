@@ -4,7 +4,7 @@
 
 ## 1. 代码基线与节点水位
 
-- **2026-12-28 工程门禁基线 (`86c2f5f`)**: 新增纯标准库离线 `ci-gate.yml`（主回归 8 组 + 独立进程 `test_opus_distribution.py`）与中文 PR 模板（未触碰 `log/`）。
+- **2026-12-28 工程门禁基线 (`075f260`)**: 新增纯标准库离线 `ci-gate.yml`（主回归 8 组 + 独立进程 `test_opus_distribution.py`）与中文 PR 模板（未触碰 `log/`）。
 - **`VPS-B` (`13.140.249.133`, 中短期开发)**: `dev` 最新部署（运行 `/opt/AI-SUM` 与 5 项 crontab）。
 - **`VPS-C` (`154.51.60.56`, 长期运行核心)**: 受 `/opt/scripts/vpsc_independent.lock` 保护，本次未触碰；**`VPS-A`** 永久弃用。
 
