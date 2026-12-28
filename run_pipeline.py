@@ -164,7 +164,9 @@ def trigger_post_pipeline_hooks(batch_id: str, snap_time: str, total_elapsed: fl
             print(f"[POST-HOOK] 进度跟踪脚本异常 (非阻塞): {e}")
 
     sync_script = "/opt/scripts/sync_to_vpsc.py"
-    if os.path.exists(sync_script):
+    if os.environ.get("AI_SUM_SINGLE_NODE", "").lower() in ("1", "true", "yes") or os.path.exists("/opt/scripts/vpsc_independent.lock"):
+        print("[POST-HOOK] 本机为独立单节点 (VPS-C)，跳过 sync_to_vpsc.py")
+    elif os.path.exists(sync_script):
         try:
             subprocess.Popen(
                 [sys.executable, sync_script, "--trigger", f"pipeline:{batch_id}"],

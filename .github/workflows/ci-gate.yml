@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [master, dev]
   push:
-    branches: [dev]
+    branches: [master, dev]
     paths:
       - '.github/workflows/ci-gate.yml'
       - 'master-scan/**'
