@@ -36,11 +36,14 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install minimal test dependencies (market_context/trend_analyzer)
+        run: python -m pip install -q numpy httpx
+
       - name: Bytecode compile check
         run: python -m compileall -q master-scan opus-scan unified-scan bigcoin cost-basis-scan meta-verdict alpha_oi_scan anomaly_watch signal_validation tests
 
-      - name: Run main offline regression suite (8 groups)
-        run: python -m unittest tests/test_fixes_1209.py tests/test_cross_project_fixes.py tests/test_post_slim_fixes.py tests/test_screen10_alpha_oi.py tests/test_anomaly_freshness.py tests/test_gecko_dirty_pool_resolver.py tests/test_screen9_and_db_lock.py tests/test_p0_p1_fixes_1227.py
+      - name: Run pure offline regression suite (6 groups)
+        run: python -m unittest tests/test_fixes_1209.py tests/test_cross_project_fixes.py tests/test_post_slim_fixes.py tests/test_anomaly_freshness.py tests/test_gecko_dirty_pool_resolver.py tests/test_p0_p1_fixes_1227.py
 
       - name: Run opus distribution suite in isolated process
         run: python -m unittest tests/test_opus_distribution.py

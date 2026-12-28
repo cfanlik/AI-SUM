@@ -17,6 +17,7 @@
 
 ## 3. 门禁校验命令（推 `dev` 前必跑）
 - **语法全检**: `/usr/bin/python3 -m compileall -q master-scan opus-scan unified-scan bigcoin cost-basis-scan meta-verdict alpha_oi_scan anomaly_watch signal_validation tests`
-- **主回归套 (7 组)**: `/usr/bin/python3 -m unittest tests/test_fixes_1209.py tests/test_cross_project_fixes.py tests/test_post_slim_fixes.py tests/test_screen10_alpha_oi.py tests/test_anomaly_freshness.py tests/test_gecko_dirty_pool_resolver.py tests/test_screen9_and_db_lock.py`
+- **离线 CI 门禁（`ci-gate.yml` 6 组 + 独立进程 `test_opus_distribution.py`，`local == CI`）**: `python3 -m unittest tests/test_fixes_1209.py tests/test_cross_project_fixes.py tests/test_post_slim_fixes.py tests/test_anomaly_freshness.py tests/test_gecko_dirty_pool_resolver.py tests/test_p0_p1_fixes_1227.py`
+- **主回归套 (含 2 组需生产 DB 的 `screen9/screen10`)**: `/usr/bin/python3 -m unittest tests/test_fixes_1209.py tests/test_cross_project_fixes.py tests/test_post_slim_fixes.py tests/test_screen10_alpha_oi.py tests/test_anomaly_freshness.py tests/test_gecko_dirty_pool_resolver.py tests/test_screen9_and_db_lock.py`
 - **独立进程测试**: `/usr/bin/python3 -m unittest tests/test_opus_distribution.py`（禁止合并入上方同一进程）
 - **VPS 发布**: `git push origin dev` 后于 `VPS-B`（及按需对齐 `VPS-C`）执行 `git pull --ff-only origin dev`。
