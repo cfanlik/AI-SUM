@@ -5,14 +5,14 @@
 ## 1. 节点架构与路径映射
 | 节点 | 角色 | 运行路径与软链 | 状态 |
 | :--- | :--- | :--- | :--- |
-| **`VPS-C` (`154.51.60.56`)** | **长期运行单节点核心** | `/opt/AI-SUM`（`/opt/ai-sum -> /opt/AI-SUM`） | 主干 `master` 经 PR 合并后运行；5 项周期 cron (`nice -n 10`)，单节点跳过 `sync_to_vpsc.py` |
-| **`VPS-B` (`13.140.249.133`)** | **已停机冷备（待人工销毁）** | — | 全部服务与定时任务已停用 |
+| **`VPS-C` (`154.51.60.56`)** | **长期运行单节点核心** | `/opt/AI-SUM`（`/opt/ai-sum -> /opt/AI-SUM`） | 风险分级全自动（`low/medium` 直推/自动合入 `master`；`high` 需人工 PR `Merged`）；声明式 `ai-sum-scheduler.service` (5 任务)，单节点跳过 `sync_to_vpsc.py` |
+| **`VPS-B` (`13.140.249.133`)** | **冷备沙盒（拟 `2027-01-08` 人工销毁）** | — | 全部服务与定时任务已停用 |
 | **`VPS-A` (`118.193.33.162`)** | **[已弃用 / DEPRECATED]** | — | 严禁推送、部署或跨机操作 |
 
 ## 2. 开发与运行不变量
 1. **强制北京时间 (UTC+8)**：所有模块入口必须通过 `bj_time.ensure_beijing_tz()` 统一时区，严禁混用 UTC/本地时区切片。
 2. **串行防重入与新鲜度门禁**：主链路仅由 `run_pipeline.py` 调度，使用排他锁 `/tmp/ai_sum_pipeline.lock` 与 `check_stale_gate()` 比对上游 `select.db` 批次；调试可用 `--force` 绕过门禁。
-3. **沙盒隔离原则**：修改与测试强制在 `VPS-B` `/tmp/<MMDD>/AI-SUM-dev` 进行，禁止直接改 `/opt/AI-SUM` 或向 Git 提交 `.db`、`report/`、`log/`、`.env`。
+3. **沙盒隔离原则**：修改与测试强制在隔离沙盒进行（`VPS-B` `2027-01-08` 删机前可用 `/tmp/<MMDD>/AI-SUM-master`，之后统一 `VPS-C /var/tmp/agy-sandbox/<MMDD>/AI-SUM-master`），禁止直接改 `/opt/AI-SUM` 或向 Git 提交 `.db`、`report/`、`log/`、`.env`。
 4. **上游只读边界**：上游 `/opt/select-coin/data/select.db` 一律以 SQLite 只读模式 `ATTACH`/连接，写入仅落 `select-sum.db`、`data/signal-validation.db` 或 `data/backtest-validation.db`。
 
 ## 3. 门禁校验命令（推 `dev` 前必跑）
