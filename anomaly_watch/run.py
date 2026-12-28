@@ -13,7 +13,7 @@ def main():
     # 专报生成前触发即时增量物化同步，以获取源端 select.db 最新快照和 Gecko 价格
     print("Executing Real-time Materialize Surge Sync...")
     try:
-        subprocess.run(["/usr/bin/python3", "meta-verdict/materialize_surge.py"], 
+        subprocess.run([sys.executable, "meta-verdict/materialize_surge.py"], 
                        cwd="/opt/AI-SUM", check=True, timeout=120)
     except subprocess.TimeoutExpired:
         print("Warning: materialize_surge sync timed out after 120s, continuing...")
@@ -84,7 +84,7 @@ def main():
     # 运行新版 剧烈突发吸筹风控专报 生成器
     print("Executing Anomaly Intense Surge Report...")
     try:
-        subprocess.run(["/usr/bin/python3", "meta-verdict/anomaly_surge_report.py"], cwd="/opt/AI-SUM", check=True)
+        subprocess.run([sys.executable, "meta-verdict/anomaly_surge_report.py"], cwd="/opt/AI-SUM", check=True)
     except Exception as e:
         print(f"Error executing anomaly_surge_report: {e}")
 
