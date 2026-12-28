@@ -1128,9 +1128,42 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
     written_addrs = set()
     written_syms = set()
 
-    def _insert(addr, sym, bt, mig, ts, liq, dt=None):
+    # C2-1/R3: Build single-chain addr map & multi-chain collision guard set before UNIQUE(chain, addr, date) migration
+    addr_chain_map = {}
+    multi_chain_addrs = set()
+    try:
+        import sqlite3 as _sq3
+        _cs = _sq3.connect(f"file:{SRC_DB}?mode=ro", uri=True, timeout=10)
+        for _a, _cnt, _ch in _cs.execute(
+            "SELECT LOWER(token_address), COUNT(DISTINCT LOWER(chain)), MIN(LOWER(chain)) "
+            "FROM token_names WHERE token_address IS NOT NULL AND token_address != '' AND chain IS NOT NULL AND chain != '' "
+            "GROUP BY LOWER(token_address)"
+        ).fetchall():
+            if _cnt and int(_cnt) > 1:
+                multi_chain_addrs.add(_a)
+            elif _a and _ch:
+                addr_chain_map[_a] = _ch
+        _cs.close()
+    except Exception:
+        pass
+    try:
+        for _mr in sumdb.execute(
+            "SELECT LOWER(token_address) AS a, LOWER(chain) AS c FROM meta_snapshots "
+            "WHERE scan_time = (SELECT MAX(scan_time) FROM meta_snapshots) AND chain IS NOT NULL AND chain != ''"
+        ).fetchall():
+            if _mr["a"] and _mr["a"] not in multi_chain_addrs and _mr["a"] not in addr_chain_map:
+                addr_chain_map[_mr["a"]] = _mr["c"]
+    except Exception:
+        pass
+
+    def _insert(addr, sym, bt, mig, ts, liq, dt=None, chain=""):
         nonlocal count
         try:
+            _al = (addr or "").strip().lower()
+            if _al in multi_chain_addrs:
+                _chain_val = ""
+            else:
+                _chain_val = (chain or addr_chain_map.get(_al, "")).strip().lower()
             rolling = bt.get("rolling_7d_ret") if bt else None
             ret_72h = mig.get("retention_72h") if mig else None
             resilience = None
@@ -1147,8 +1180,8 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                  volume_24h, reserve_usd, buy_tx_pct, turnover_ratio, mdd,
                  retention_24h, retention_72h, top10_delta_24h, top10_delta_72h,
                  pnl_ratio, bs_ratio_24h, whale_divergence, concentration, macro_score, micro_score,
-                 rolling_7d_ret, alpha_ret, peak_return, resilience_index)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 rolling_7d_ret, alpha_ret, peak_return, resilience_index, chain)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 today, addr, sym, bt.get("date") if bt else None,
                 bt.get("signal", "NONE") if bt else "NONE",
@@ -1176,6 +1209,7 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                 bt.get("alpha_ret") if bt else None,
                 bt.get("peak_return") if bt else None,
                 resilience,
+                _chain_val,
             ))
             count += 1
             written_addrs.add(addr)
@@ -1188,7 +1222,7 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
         addr = bt.get("addr", "")
         sym = bt["symbol"]
         dt = dt_map.get(addr.lower()) if (dt_map and addr) else None
-        _insert(addr, sym, bt, mig_map.get(addr, {}), ts_map.get(sym, {}), liq_map.get(sym, {}), dt)
+        _insert(addr, sym, bt, mig_map.get(addr, {}), ts_map.get(sym, {}), liq_map.get(sym, {}), dt, bt.get("chain", ""))
 
     # 2. 写入有迁移数据但无回测数据的代币
     for mig in mig_data:
@@ -1197,21 +1231,21 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
             continue
         sym = mig["symbol"]
         dt = dt_map.get(addr.lower()) if (dt_map and addr) else None
-        _insert(addr, sym, None, mig, ts_map.get(sym, {}), liq_map.get(sym, {}), dt)
+        _insert(addr, sym, None, mig, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, mig.get("chain", ""))
 
     # V3: 3. meta_snapshots ACC/DIST 全量补漏
     try:
         meta_rows = sumdb.execute(
-            "SELECT token_symbol, token_address FROM meta_snapshots "
+            "SELECT token_symbol, token_address, chain FROM meta_snapshots "
             "WHERE scan_time=(SELECT MAX(scan_time) FROM meta_snapshots) "
             "AND meta_verdict IN ('ACC','DIST')"
         ).fetchall()
         for r in meta_rows:
-            sym, addr = r["token_symbol"], r["token_address"]
+            sym, addr, ch = r["token_symbol"], r["token_address"], (r["chain"] or "")
             if sym in written_syms or addr in written_addrs:
                 continue
             dt = dt_map.get(addr.lower()) if (dt_map and addr) else None
-            _insert(addr, sym, None, {}, ts_map.get(sym, {}), liq_map.get(sym, {}), dt)
+            _insert(addr, sym, None, {}, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, ch)
     except Exception:
         pass
 

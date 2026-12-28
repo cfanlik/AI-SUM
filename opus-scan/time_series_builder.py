@@ -36,6 +36,14 @@ class TimeSeriesResult:
 
     # 派生斜率（有默认值，必须排在无默认值字段之后）
     cex_hold_slope: float = 0.0   # CEX 占比线性斜率（正=流入，负=流出）
+    cex_delta_pp: float | None = None      # C2-3: 绝对百分点差 (latest - earliest)
+    cex_delta_rel_pct: float | None = None # C2-3: 相对变化率 (%)
+
+    def __post_init__(self):
+        if self.cex_delta_pp is None:
+            self.cex_delta_pp = round(float(self.cex_hold_latest) - float(self.cex_hold_earliest), 3)
+        if self.cex_delta_rel_pct is None:
+            self.cex_delta_rel_pct = round(float(self.cex_delta_pct), 1)
 
 
 def _linear_slope(values: list[float]) -> float:
@@ -112,6 +120,8 @@ def build_time_series(
         cex_hold_latest=round(latest["cex_hold"] or 0, 3),
         cex_delta_pct=round(cex_delta, 1),
         cex_hold_slope=round(cex_hold_slope, 3),
+        cex_delta_pp=round(float(latest["cex_hold"] or 0) - float(earliest["cex_hold"] or 0), 3),
+        cex_delta_rel_pct=round(cex_delta, 1),
         supernode_delta=(latest.get("supernode_cnt") or 0) - (earliest.get("supernode_cnt") or 0),
         hidden_whale_latest=latest.get("hidden_whale") or 0,
         avg_score_latest=round(latest.get("avg_score") or 0, 1),

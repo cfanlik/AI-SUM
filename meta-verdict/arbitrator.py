@@ -116,6 +116,19 @@ class MetaResult:
     raw_master_signal:  str = ""
     raw_unified_signal: str = ""
 
+    # C2-2/V1 正交双轨列（绝不影响旧 meta_score / meta_verdict / stage / lifecycle_status）
+    chain_flow_score:         float | None = None
+    chain_flow_verdict:       str = "NOT_EVALUATED"
+    opus_scale_tag:           str = "LEGACY_REL_PCT"
+    price_drawdown_gate:      str = "NOT_EVALUATED"
+    gate_source:              str = "NONE"
+    price_ref_date:           str | None = None
+    price_ref_age_days:       int | None = None
+    rolling_7d_ret:           float | None = None
+    hold_delta_72h_cst_pct:   float | None = None
+    hold_delta_72h_clean_pct: float | None = None
+    cohort_inter_cnt:         int = 0
+
 
 # ── 全局 CEX 资金流缓存与 Watchdog 熔断机制 ──
 _cex_flow_cache = None
@@ -472,6 +485,9 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
 
     # ── 2.2 P2 出货风控与看涨纠偏雷达 ──
     _dump_penalty = 0.0
+    _c_pen = 0.0
+    _o_pen = 0.0
+    _cex_only_pen = 0.0
     _dump_reasons = []
 
     # 维度 A: 价格偏离连续平滑惩罚算子
@@ -490,6 +506,7 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         h_loss = abs(t.hold_delta_72h_pct)
         ratio = min(1.0, (h_loss - 5.0) / (15.0 - 5.0))
         c_pen = round(0.5 + 1.0 * ratio, 2)
+        _c_pen = c_pen
         _dump_penalty += c_pen
         if c_pen >= 1.3:
             _dump_reasons.append(f"72h持仓断崖抛售({t.hold_delta_72h_pct:+.1f}%)")
@@ -502,6 +519,7 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     if t.opus_verdict in ("SLOW_DISTRIBUTION", "DISTRIBUTING") and t.opus_dist_conf >= 30.0:
         ratio = min(1.0, (t.opus_dist_conf - 30.0) / (60.0 - 30.0))
         o_pen = round(0.5 + 1.0 * ratio, 2)
+        _o_pen = o_pen
         _dump_penalty += o_pen
         _dump_reasons.append(f"opus出货({t.opus_verdict},{t.opus_dist_conf:.0f}%)")
 
@@ -531,7 +549,39 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     # 透传偏离度数据供报告层展示
     res.price_now_ret = t.price_now_ret
     res.hold_delta_72h_pct = t.hold_delta_72h_pct
+    res.hold_delta_72h_cst_pct = getattr(t, "hold_delta_72h_cst_pct", None)
+    res.hold_delta_72h_clean_pct = getattr(t, "hold_delta_72h_clean_pct", None)
+    res.cohort_inter_cnt = int(getattr(t, "cohort_inter_cnt", 0) or 0)
+    res.price_ref_date = getattr(t, "price_ref_date", None)
+    res.price_ref_age_days = getattr(t, "price_ref_age_days", None)
+    res.rolling_7d_ret = getattr(t, "rolling_7d_ret", None)
     res.acc_count_latest = t.acc_count_latest
+
+    # C2-2/V1 正交纯链上筹码分与 verdict（剥离 p_pen 与 -50% 价格破位扣分，保留 opus_score - _o_pen 幅度防 DIST=0 致盲）
+    if res.cex_flow_status == "INFLOW_DUMP":
+        _cex_only_pen = 2.50
+    res.chain_flow_score = round(raw_total - _c_pen - _o_pen - _cex_only_pen, 2)
+    res.opus_scale_tag = "LEGACY_REL_PCT"
+    if _low_cov and res.chain_flow_score >= 3.0:
+        res.chain_flow_verdict = "INSUFFICIENT_FLOW_COVERAGE"
+    elif res.chain_flow_score >= 3.0:
+        res.chain_flow_verdict = "ACC"
+    elif res.chain_flow_score <= -2.0:
+        res.chain_flow_verdict = "DIST"
+    else:
+        res.chain_flow_verdict = "NEUTRAL"
+
+    if t.price_now_ret is None:
+        res.price_drawdown_gate = "NOT_EVALUATED"
+    elif t.price_now_ret <= -70.0:
+        res.price_drawdown_gate = "DECAY_70"
+    elif t.price_now_ret <= -50.0:
+        res.price_drawdown_gate = "DECAY_50"
+    elif t.price_now_ret <= -15.0:
+        res.price_drawdown_gate = "WARN_15"
+    else:
+        res.price_drawdown_gate = "PASS"
+    res.gate_source = "ARBITRATOR" if is_breakdown else "NONE"
 
     # 3. 判定 meta_verdict & stage
     is_force_dist = (t.price_now_ret is not None and t.price_now_ret <= -70.0)

@@ -48,8 +48,10 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
     if not retention and conn:
         try:
             row_th = conn.execute(
-                "SELECT retention_7d FROM token_history WHERE lower(token_address) = lower(?) ORDER BY computed_date DESC LIMIT 1",
-                (res.token_address,)
+                "SELECT retention_7d FROM token_history "
+                "WHERE lower(token_address) = lower(?) AND (lower(chain) = lower(?) OR chain = '' OR chain IS NULL) "
+                "ORDER BY (chain != '') DESC, computed_date DESC LIMIT 1",
+                (res.token_address, getattr(res, "chain", "") or "")
             ).fetchone()
             if row_th and row_th[0] is not None:
                 retention = round(float(row_th[0]), 2)
@@ -64,8 +66,10 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
     if price_ret is None and conn:
         try:
             row_p = conn.execute(
-                "SELECT price_now_ret FROM token_history WHERE lower(token_address) = lower(?) ORDER BY computed_date DESC LIMIT 1",
-                (res.token_address,)
+                "SELECT price_now_ret FROM token_history "
+                "WHERE lower(token_address) = lower(?) AND (lower(chain) = lower(?) OR chain = '' OR chain IS NULL) "
+                "ORDER BY (chain != '') DESC, computed_date DESC LIMIT 1",
+                (res.token_address, getattr(res, "chain", "") or "")
             ).fetchone()
             if row_p and row_p[0] is not None:
                 price_ret = round(float(row_p[0]), 2)
@@ -82,6 +86,10 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
         res.stage = "DISTRIBUTING"
         res.confidence_tier = "DENIED"
         res.lifecycle_status = status
+        if getattr(res, "gate_source", "NONE") in ("NONE", "", None):
+            res.gate_source = "GATE_0.5"
+        if getattr(res, "price_drawdown_gate", "NOT_EVALUATED") in ("NOT_EVALUATED", "PASS", ""):
+            res.price_drawdown_gate = "DECAY_70" if price_ret <= -70.0 else ("DECAY_50" if price_ret <= -50.0 else "WARN_15")
         final_score = round(max(0.0, res.meta_score + delta), 2)
         return FitCalibrationResult(
             token_address=res.token_address,

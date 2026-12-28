@@ -66,15 +66,15 @@ def load_snapshot_stats_series(
         SELECT
             snapshot_time,
             COUNT(*) AS total,
-            SUM(CASE WHEN is_accumulating=1 THEN 1 ELSE 0 END) AS acc_cnt,
+            SUM(CASE WHEN is_accumulating=1 AND COALESCE(is_cex,0)=0 AND COALESCE(is_dex,0)=0 AND COALESCE(is_contract,0)=0 AND COALESCE(is_supernode,0)=0 THEN 1 ELSE 0 END) AS acc_cnt,
             AVG(acc_score) AS avg_score,
-            SUM(CASE WHEN is_accumulating=1 THEN hold_percentage ELSE 0 END) AS acc_hold_pct,
+            SUM(CASE WHEN is_accumulating=1 AND COALESCE(is_cex,0)=0 AND COALESCE(is_dex,0)=0 AND COALESCE(is_contract,0)=0 AND COALESCE(is_supernode,0)=0 THEN hold_percentage ELSE 0 END) AS acc_hold_pct,
             SUM(CASE WHEN is_cex=1 THEN hold_percentage ELSE 0 END) AS cex_hold,
             SUM(CASE WHEN is_contract=1 THEN hold_percentage ELSE 0 END) AS contract_hold,
             SUM(CASE WHEN is_dex=1 THEN hold_percentage ELSE 0 END) AS dex_hold,
             SUM(CASE WHEN is_supernode=1 THEN 1 ELSE 0 END) AS supernode_cnt,
             SUM(CASE WHEN hold_percentage >= 2.0
-                AND is_cex=0 AND is_contract=0 AND is_supernode=0
+                AND COALESCE(is_cex,0)=0 AND COALESCE(is_dex,0)=0 AND COALESCE(is_contract,0)=0 AND COALESCE(is_supernode,0)=0
                 THEN 1 ELSE 0 END) AS hidden_whale
         FROM src_db.bubblemap_holders
         WHERE chain = ? AND token_address = ? AND snapshot_time >= ?{s3_clause}

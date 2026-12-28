@@ -52,7 +52,7 @@ def analyze_cex_flow(stats_series: list[dict]) -> dict:
     cex_earliest = earliest.get("cex_hold") or 0
     cex_latest = latest.get("cex_hold") or 0
 
-    # 绝对百分点差值（与opus-scan一致：如 31%→87% = +56个百分点）
+    # 绝对百分点差值（注意：opus-scan cex_delta_pct 为相对变化率%，绝对百分点差见 cex_delta_pp；如 31%→87% = +56pp）
     cex_delta_pct = round(cex_latest - cex_earliest, 1)
 
     # 线性斜率（最近 min(8, total) 个点）

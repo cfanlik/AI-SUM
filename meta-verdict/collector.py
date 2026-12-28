@@ -82,7 +82,13 @@ class TokenEngineData:
     fresh_1_7d_hold_pct:float = 0.0
 
     # ── 新增: P2 出货风控与偏离度透传 ──
-    hold_delta_72h_pct: float | None = None    # 72h 固定吸筹队列持仓变化率 (%)
+    hold_delta_72h_pct: float | None = None    # 72h 固定吸筹队列持仓变化率 (%, 旧口径保持兼容)
+    hold_delta_72h_cst_pct: float | None = None # 72h 锚定 latest_snap_time 无穿越修正口径 (%)
+    hold_delta_72h_clean_pct: float | None = None # 72h 清洁全池交集口径 (%, 对齐 monitor)
+    cohort_inter_cnt:   int = 0                 # 清洁全池 72h 交集地址数
+    price_ref_date:     str | None = None       # 信号首发基准日期 (signal_first_seen)
+    price_ref_age_days: int | None = None       # 基准价距今天数
+    rolling_7d_ret:     float | None = None     # 近 7 日滚动涨幅 (%)
     acc_count_latest:   int = 0                 # 最新快照吸筹地址数 (防误杀门禁)
     price_now_ret:      float | None = None     # 信号首发至今价格收益率 (%)
     retention_7d:       float = 0.0             # 7d 锁仓留存率 (%)
@@ -427,7 +433,7 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                     curr_wallets_rows = conn.execute(f"""
                         SELECT wallet_address, hold_amount FROM src.bubblemap_holders
                         WHERE chain = ? AND token_address = ? AND snapshot_time = ?
-                          AND is_accumulating = 1{s3_sql}
+                          AND is_accumulating = 1{infra_sql}{s3_sql}
                     """, (t.chain, t.token_address, latest_snap_time)).fetchall()
 
                     # 当 cost_basis_snapshots 停滞缺失时，用同源 bubblemap_holders.gmgn_avg_price 中位数回退填充 cb_vwap 并记录样本数 n
@@ -481,6 +487,40 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                                 t.hold_delta_72h_pct = round(
                                     (curr_hold - prev_hold) / prev_hold * 100.0, 2
                                 )
+
+                        # C2-3/R7b/V7: Anchor 72h window strictly to latest_snap_time (zero UTC 8h drift & zero replay lookahead)
+                        row_t_72h_cst = conn.execute(f"""
+                            SELECT snapshot_time FROM src.bubblemap_holders
+                            WHERE chain = ? AND token_address = ?
+                              AND snapshot_time <= datetime(?, '-70 hours')
+                              AND snapshot_time >= datetime(?, '-120 hours'){s3_sql}
+                            ORDER BY snapshot_time DESC LIMIT 1
+                        """, (t.chain, t.token_address, latest_snap_time, latest_snap_time)).fetchone()
+                        if row_t_72h_cst and row_t_72h_cst[0]:
+                            snap_72h_cst_time = row_t_72h_cst[0]
+                            prev_cst_rows = conn.execute(f"""
+                                SELECT wallet_address, hold_amount FROM src.bubblemap_holders
+                                WHERE chain = ? AND token_address = ? AND snapshot_time = ?{infra_sql}{s3_sql}
+                            """, (t.chain, t.token_address, snap_72h_cst_time)).fetchall()
+                            prev_cst_map = {pr[0]: float(pr[1] or 0) for pr in prev_cst_rows}
+                            prev_acc_hold_cst = sum(prev_cst_map.get(w, 0.0) for w in cohort_wallets)
+                            if prev_acc_hold_cst > 0:
+                                t.hold_delta_72h_cst_pct = round((curr_hold - prev_acc_hold_cst) / prev_acc_hold_cst * 100.0, 2)
+                            curr_clean_rows = conn.execute(f"""
+                                SELECT wallet_address, hold_amount FROM src.bubblemap_holders
+                                WHERE chain = ? AND token_address = ? AND snapshot_time = ?{infra_sql}{s3_sql}
+                            """, (t.chain, t.token_address, latest_snap_time)).fetchall()
+                            inter_curr = 0.0
+                            inter_prev = 0.0
+                            inter_cnt = 0
+                            for cw, ca in curr_clean_rows:
+                                if cw in prev_cst_map:
+                                    inter_curr += float(ca or 0)
+                                    inter_prev += prev_cst_map[cw]
+                                    inter_cnt += 1
+                            t.cohort_inter_cnt = inter_cnt
+                            if inter_prev > 0 and inter_cnt > 0:
+                                t.hold_delta_72h_clean_pct = round((inter_curr - inter_prev) / inter_prev * 100.0, 2)
             except Exception as _e72:
                 logger.debug("%s 72h持仓分析跳过: %s", t.token_symbol, _e72)
 
@@ -557,10 +597,12 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
         try:
             for k, t in tokens.items():
                 row_th = conn.execute("""
-                    SELECT price_now_ret, retention_7d, resilience_index FROM token_history
+                    SELECT price_now_ret, retention_7d, resilience_index, signal_first_seen, rolling_7d_ret, computed_date
+                    FROM token_history
                     WHERE lower(token_address) = lower(?)
-                    ORDER BY computed_date DESC LIMIT 1
-                """, (t.token_address,)).fetchone()
+                      AND (lower(chain) = lower(?) OR chain = '' OR chain IS NULL)
+                    ORDER BY (chain != '') DESC, computed_date DESC LIMIT 1
+                """, (t.token_address, t.chain or '')).fetchone()
                 if row_th:
                     if row_th["price_now_ret"] is not None:
                         t.price_now_ret = round(float(row_th["price_now_ret"]), 2)
@@ -568,6 +610,18 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                         t.retention_7d = round(float(row_th["retention_7d"]), 2)
                     if "resilience_index" in row_th.keys() and row_th["resilience_index"] is not None:
                         t.resilience_index = round(float(row_th["resilience_index"]), 2)
+                    if "rolling_7d_ret" in row_th.keys() and row_th["rolling_7d_ret"] is not None:
+                        t.rolling_7d_ret = round(float(row_th["rolling_7d_ret"]), 2)
+                    sfs = row_th["signal_first_seen"] if "signal_first_seen" in row_th.keys() else None
+                    if sfs:
+                        t.price_ref_date = str(sfs)[:10]
+                        try:
+                            ref_anchor = str(row_th["computed_date"] or "")[:10]
+                            d_ref = datetime.strptime(t.price_ref_date, "%Y-%m-%d")
+                            d_now = datetime.strptime(ref_anchor, "%Y-%m-%d") if ref_anchor else datetime.now()
+                            t.price_ref_age_days = max(0, (d_now - d_ref).days)
+                        except Exception:
+                            t.price_ref_age_days = None
         except Exception as _eth:
             logger.debug("token_history 收益补全异常: %s", _eth)
     except Exception as _e:
@@ -712,7 +766,18 @@ def save_meta_result(conn: sqlite3.Connection, result: dict):
         ("fit_score_delta", "REAL DEFAULT 0"),
         ("calibrated_score", "REAL DEFAULT 0"),
         ("lifecycle_status", "TEXT DEFAULT 'NORMAL'"),
-        ("fit_action_guide", "TEXT DEFAULT ''")
+        ("fit_action_guide", "TEXT DEFAULT ''"),
+        ("chain_flow_score", "REAL DEFAULT NULL"),
+        ("chain_flow_verdict", "TEXT DEFAULT 'NOT_EVALUATED'"),
+        ("opus_scale_tag", "TEXT DEFAULT 'LEGACY_REL_PCT'"),
+        ("price_drawdown_gate", "TEXT DEFAULT 'NOT_EVALUATED'"),
+        ("gate_source", "TEXT DEFAULT 'NONE'"),
+        ("price_ref_date", "TEXT DEFAULT NULL"),
+        ("price_ref_age_days", "INTEGER DEFAULT NULL"),
+        ("rolling_7d_ret", "REAL DEFAULT NULL"),
+        ("hold_delta_72h_cst_pct", "REAL DEFAULT NULL"),
+        ("hold_delta_72h_clean_pct", "REAL DEFAULT NULL"),
+        ("cohort_inter_cnt", "INTEGER DEFAULT 0")
     ]:
         try:
             conn.execute(f"ALTER TABLE meta_snapshots ADD COLUMN {col} {typedef}")
@@ -759,6 +824,17 @@ def save_meta_result(conn: sqlite3.Connection, result: dict):
         "calibrated_score": 0.0,
         "lifecycle_status": "NORMAL",
         "fit_action_guide": "",
+        "chain_flow_score": None,
+        "chain_flow_verdict": "NOT_EVALUATED",
+        "opus_scale_tag": "LEGACY_REL_PCT",
+        "price_drawdown_gate": "NOT_EVALUATED",
+        "gate_source": "NONE",
+        "price_ref_date": None,
+        "price_ref_age_days": None,
+        "rolling_7d_ret": None,
+        "hold_delta_72h_cst_pct": None,
+        "hold_delta_72h_clean_pct": None,
+        "cohort_inter_cnt": 0,
     }
     payload.update(result)
 
@@ -767,12 +843,14 @@ def save_meta_result(conn: sqlite3.Connection, result: dict):
         (scan_time, chain, token_address, token_symbol, meta_score, meta_score_smooth, meta_verdict,
          engine_hits, master_signal, opus_verdict, unified_signal, whale_level, cb_verdict, stage,
          confidence_tier, resilience_index, resilience_norm,
-         master_score, opus_score, unified_score, whale_score, cb_score, hop2_score, dump_penalty, dump_reasons, price_now_ret, hold_delta_72h_pct, fresh_wallet_score, fresh_1_7d_count, fresh_1d_count, fresh_2d_count, fresh_3d_count, fresh_4_7d_count, fresh_1_7d_hold_pct, sybil_pattern, fit_score_delta, calibrated_score, lifecycle_status, fit_action_guide)
+         master_score, opus_score, unified_score, whale_score, cb_score, hop2_score, dump_penalty, dump_reasons, price_now_ret, hold_delta_72h_pct, fresh_wallet_score, fresh_1_7d_count, fresh_1d_count, fresh_2d_count, fresh_3d_count, fresh_4_7d_count, fresh_1_7d_hold_pct, sybil_pattern, fit_score_delta, calibrated_score, lifecycle_status, fit_action_guide,
+         chain_flow_score, chain_flow_verdict, opus_scale_tag, price_drawdown_gate, gate_source, price_ref_date, price_ref_age_days, rolling_7d_ret, hold_delta_72h_cst_pct, hold_delta_72h_clean_pct, cohort_inter_cnt)
         VALUES (:scan_time, :chain, :token_address, :token_symbol, :meta_score, :meta_score_smooth, :meta_verdict,
                 :engine_hits, :master_signal, :opus_verdict, :unified_signal, :whale_level,
                 :cb_verdict, :stage,
                 :confidence_tier, :resilience_index, :resilience_norm,
-                :master_score, :opus_score, :unified_score, :whale_score, :cb_score, :hop2_score, :dump_penalty, :dump_reasons, :price_now_ret, :hold_delta_72h_pct, :fresh_wallet_score, :fresh_1_7d_count, :fresh_1d_count, :fresh_2d_count, :fresh_3d_count, :fresh_4_7d_count, :fresh_1_7d_hold_pct, :sybil_pattern, :fit_score_delta, :calibrated_score, :lifecycle_status, :fit_action_guide)
+                :master_score, :opus_score, :unified_score, :whale_score, :cb_score, :hop2_score, :dump_penalty, :dump_reasons, :price_now_ret, :hold_delta_72h_pct, :fresh_wallet_score, :fresh_1_7d_count, :fresh_1d_count, :fresh_2d_count, :fresh_3d_count, :fresh_4_7d_count, :fresh_1_7d_hold_pct, :sybil_pattern, :fit_score_delta, :calibrated_score, :lifecycle_status, :fit_action_guide,
+                :chain_flow_score, :chain_flow_verdict, :opus_scale_tag, :price_drawdown_gate, :gate_source, :price_ref_date, :price_ref_age_days, :rolling_7d_ret, :hold_delta_72h_cst_pct, :hold_delta_72h_clean_pct, :cohort_inter_cnt)
     """, payload)
     _sync_token_lifecycle_atomic(conn, payload)
     conn.commit()

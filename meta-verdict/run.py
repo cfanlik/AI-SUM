@@ -82,8 +82,11 @@ def main():
     # 从刚灌好的 hop2_tracking 表中批量读取当前快照百分比
     hop2_map = {}
     try:
-        for row in conn.execute("SELECT token_address, hop2_acc_pct FROM hop2_tracking WHERE scan_time = ?", [scan_time]):
-            hop2_map[row["token_address"].lower()] = row["hop2_acc_pct"] or 0
+        for row in conn.execute("SELECT chain, token_address, hop2_acc_pct FROM hop2_tracking WHERE scan_time = ?", [scan_time]):
+            _a = row["token_address"].lower()
+            _c = (row["chain"] or "").lower()
+            hop2_map[(_c, _a)] = row["hop2_acc_pct"] or 0
+            hop2_map.setdefault(_a, row["hop2_acc_pct"] or 0)
     except Exception as _e:
         logger.error(f"加载 hop2 映射失败: {_e}")
 
@@ -111,7 +114,7 @@ def main():
         logger.warning(f"预读历史时序 std 失败(回退0.0): {_he}")
 
     # ── Step 2: 全量仲裁（出厂即获 hop2、smooth、resilience 与 consec_acc）──
-    all_arbitrated = [arbitrate(d, hop2_pct=hop2_map.get(d.token_address.lower(), 0.0), conn=conn, scan_time=scan_time) for d in all_data]
+    all_arbitrated = [arbitrate(d, hop2_pct=hop2_map.get((d.chain.lower(), d.token_address.lower()), hop2_map.get(d.token_address.lower(), 0.0)), conn=conn, scan_time=scan_time) for d in all_data]
 
     # ── Step 3: 内存态趋势分析 + 第八屏真实价格校准（含 Gate 0.5 -15% 一票否决同步覆写）──
     trend = analyze_trend(conn, all_arbitrated, scan_time)
@@ -124,9 +127,12 @@ def main():
     screen8_data = {}
     try:
         import price_fit_radar
-        token_data_map = {d.token_address.lower(): d for d in all_data}
+        token_data_map = {}
+        for d in all_data:
+            token_data_map[(d.chain.lower(), d.token_address.lower())] = d
+            token_data_map.setdefault(d.token_address.lower(), d)
         for r in all_arbitrated:
-            t_data = token_data_map.get(r.token_address.lower())
+            t_data = token_data_map.get((r.chain.lower(), r.token_address.lower()), token_data_map.get(r.token_address.lower()))
             # 内存态终审分歧校验：若计入当轮后 series_std >= 1.8，禁止留居 L1-Alpha/Squeeze
             if getattr(r, "series_std", 0.0) >= 1.8 and r.confidence_tier in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
                 r.confidence_tier = "L2-Bet"
@@ -196,6 +202,17 @@ def main():
             "dump_reasons":       getattr(r, "dump_reasons", ""),
             "price_now_ret":      getattr(r, "price_now_ret", None),
             "hold_delta_72h_pct": getattr(r, "hold_delta_72h_pct", None),
+            "chain_flow_score": getattr(r, "chain_flow_score", None),
+            "chain_flow_verdict": getattr(r, "chain_flow_verdict", "NOT_EVALUATED"),
+            "opus_scale_tag": getattr(r, "opus_scale_tag", "LEGACY_REL_PCT"),
+            "price_drawdown_gate": getattr(r, "price_drawdown_gate", "NOT_EVALUATED"),
+            "gate_source": getattr(r, "gate_source", "NONE"),
+            "price_ref_date": getattr(r, "price_ref_date", None),
+            "price_ref_age_days": getattr(r, "price_ref_age_days", None),
+            "rolling_7d_ret": getattr(r, "rolling_7d_ret", None),
+            "hold_delta_72h_cst_pct": getattr(r, "hold_delta_72h_cst_pct", None),
+            "hold_delta_72h_clean_pct": getattr(r, "hold_delta_72h_clean_pct", None),
+            "cohort_inter_cnt": getattr(r, "cohort_inter_cnt", 0),
         })
 
     # ── 矛盾检测 ──
@@ -217,7 +234,10 @@ def main():
         handover_map = scan_position_handovers(src_conn, tokens_for_s7, min_days=14, min_usd=10000.0)
         src_conn.close()
 
-        tier_map = {d.token_address.lower(): getattr(d, "confidence_tier", "L3-Watch") for d in all_arbitrated}
+        tier_map = {}
+        for d in all_arbitrated:
+            tier_map[(d.chain.lower(), d.token_address.lower())] = getattr(d, "confidence_tier", "L3-Watch")
+            tier_map.setdefault(d.token_address.lower(), getattr(d, "confidence_tier", "L3-Watch"))
         score_map = {d.token_address.lower(): d.meta_score for d in all_arbitrated}
 
         all_keys = set(hop2_whales_map.keys()) | set(handover_map.keys())
