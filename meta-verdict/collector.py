@@ -102,6 +102,11 @@ class TokenEngineData:
     cb_sample_n:        int = 0
     cb_source:          str = "none"
     cb_engine_online:   bool = False
+    # P0-3B: 独立影子成本观测字段（绝不写入 cb_verdict/cb_score，保障双轨评分 100% 零改动）
+    shadow_cost_weighted_est: float | None = None
+    shadow_cost_sample_n:     int = 0
+    shadow_cost_supply_cov_pct: float = 0.0
+    shadow_cost_status:       str = "NOT_EVALUATED"
     raw_master_signal:  str = ""
     raw_unified_signal: str = ""
 
@@ -437,23 +442,31 @@ def collect_all_tokens(conn: sqlite3.Connection) -> list[TokenEngineData]:
                     """, (t.chain, t.token_address, latest_snap_time)).fetchall()
 
                     # 当 cost_basis_snapshots 停滞缺失时，用同源 bubblemap_holders.gmgn_avg_price 中位数回退填充 cb_vwap 并记录样本数 n
-                    if has_gmgn_avg_price and t.cb_vwap <= 0:
+                    if has_gmgn_avg_price:
                         avg_rows = conn.execute(f"""
-                            SELECT gmgn_avg_price FROM src.bubblemap_holders
+                            SELECT gmgn_avg_price, COALESCE(hold_percentage, 0.0) FROM src.bubblemap_holders
                             WHERE chain = ? AND token_address = ? AND snapshot_time = ?
                               AND gmgn_avg_price > 0{s3_sql}
                         """, (t.chain, t.token_address, latest_snap_time)).fetchall()
                         if avg_rows:
-                            vals = sorted(float(ar[0]) for ar in avg_rows if ar[0] and ar[0] > 0)
-                            if vals:
-                                n_v = len(vals)
-                                t.cb_sample_n = n_v
-                                t.cb_source = "gmgn_fallback"
-                                t.cb_vwap = vals[n_v // 2] if (n_v % 2) else (vals[n_v // 2 - 1] + vals[n_v // 2]) / 2.0
-                                cur_p = t.cb_gecko_price or t.price_usd
-                                if cur_p > 0 and t.cb_vwap > 0 and t.cb_windfall_pct == 0:
-                                    t.cb_gecko_price = cur_p
-                                    t.cb_windfall_pct = round((cur_p - t.cb_vwap) / t.cb_vwap * 100.0, 2)
+                            pairs = [(float(ar[0]), max(0.0, float(ar[1] or 0.0))) for ar in avg_rows if ar[0] and float(ar[0]) > 0]
+                            if pairs:
+                                n_v = len(pairs)
+                                w_sum = sum(pct for _, pct in pairs)
+                                t.shadow_cost_sample_n = n_v
+                                t.shadow_cost_supply_cov_pct = round(w_sum, 4)
+                                if w_sum > 0:
+                                    t.shadow_cost_weighted_est = round(sum(px * pct for px, pct in pairs) / w_sum, 10)
+                                t.shadow_cost_status = "OK_SHADOW" if (n_v >= 8 and w_sum >= 3.0) else "INSUFFICIENT_COST_SAMPLE"
+                                if t.cb_vwap <= 0:
+                                    vals = sorted(px for px, _ in pairs)
+                                    t.cb_sample_n = n_v
+                                    t.cb_source = "gmgn_fallback"
+                                    t.cb_vwap = vals[n_v // 2] if (n_v % 2) else (vals[n_v // 2 - 1] + vals[n_v // 2]) / 2.0
+                                    cur_p = t.cb_gecko_price or t.price_usd
+                                    if cur_p > 0 and t.cb_vwap > 0 and t.cb_windfall_pct == 0:
+                                        t.cb_gecko_price = cur_p
+                                        t.cb_windfall_pct = round((cur_p - t.cb_vwap) / t.cb_vwap * 100.0, 2)
 
                     if curr_wallets_rows:
                         curr_hold = sum(float(r[1] or 0) for r in curr_wallets_rows)

@@ -1,6 +1,6 @@
 # AI-SUM 当前运行状态快照 (STATE)
 
-> 更新时间: 2026-12-28 21:10 CST | **每次重要变更或发版后直接覆盖更新本文件**。
+> 更新时间: 2026-12-29 14:35 CST | **每次重要变更或发版后直接覆盖更新本文件**。
 
 ## 1. 代码基线与节点水位
 - **`VPS-C` (`154.51.60.56`, 唯一运行节点)**: `master@b3a41d5`（`/opt/AI-SUM`，`ai-sum-scheduler.service` 守护，统一走 `/opt/select-coin/.venv/bin/python3` 与 `AI_SUM_SINGLE_NODE=1`）。
@@ -16,3 +16,8 @@
 ## 3. 前序基线与下一阶段 (`Phase 4`)
 - **前序 `2026-12-27` 基线**: 全链路新池流水覆盖率门禁（`coverage_helper.py`）、`dex_penetration` `bm_schedule_config` 取批、12+ 处 `s3_blocked=1` 过滤与离线 `ci-gate.yml`。
 - **待独立 `HIGH` 中文 PR (`Phase 4`)**: `opus` 阈值切 `cex_delta_pp`、`Gate 0.5` 远古锚点改滚动窗口、`token_history` 重建 `UNIQUE(chain, token_address, computed_date)`（待 `>=14d` `paper_mode=0` 双轨样本后评估并联动 `auto-job`）。
+
+## 4. 2026-12-29 `plan-carbon` 闭环底座 (`P0-3 / P1-1 / P1-2 / P2-1`)
+- `meta-verdict/history_report.py`: 修复 `gecko_fallback_map` 死变量与 `volume_24h→vol_24h` / `reserve_usd→reserve` 字段名及物理键适配，上游缺行情显式留 `NULL` + `liq_status='MISSING_MARKET_DATA'`（不填假 `0`，不改旧唯一键）。
+- `meta-verdict/collector.py`: 旁路新增 `shadow_cost_*` 观测字段（持仓加权均价估计与覆盖率门禁），保持 `cb_verdict`/`cb_score`/`meta_score`/`chain_flow_score` 100% 零变动。
+- `signal_validation/monitor_feedback_loop.py`: 新增显式 `(chain, token_address)` 只读 `whaleradar.db:realtime_signal_overlay` 读取器、原子写穿 `holder_structure_daily`/`holder_structure_latest` 表，以及独立库 `data/execution-feedback.db:execution_feedback`（硬拆 `pm=0` vs `pm=1`、跨批可见防自回流、零触碰 `signal-validation.db:signal_decision_result`）。

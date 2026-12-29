@@ -1100,28 +1100,80 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
         except Exception:
             pass
 
-    # 索引化 (V5.1 补全跨库全量行情 mapping)
+    # P0-3A: 新增行情来源/时效/缺失状态观测列（不重建旧唯一键，兼容老表）
+    for col, typedef in [("liq_source", "TEXT"), ("liq_as_of", "TEXT"), ("liq_status", "TEXT")]:
+        try:
+            sumdb.execute(f"ALTER TABLE token_history ADD COLUMN {col} {typedef}")
+        except Exception:
+            pass
+
+    # 索引化 (P0-3A: 物理键优先，字段名统一对齐 vol_24h / reserve)
     mig_map = {r["addr"]: r for r in mig_data if r.get("addr")}
     ts_map = {r["symbol"]: r for r in ts_data}
-    liq_map = {r["symbol"]: r for r in (liq_data or [])}
-    
-    # 动态加载 select.db 原生库全量代币行情兜底
+    liq_by_phys = {}
+    liq_by_addr = {}
+    liq_map = {}
+    for r in (liq_data or []):
+        _la = str(r.get("addr") or r.get("token_address") or "").strip().lower()
+        _lc = str(r.get("chain") or "").strip().lower()
+        _ls = str(r.get("symbol") or "").strip()
+        _rec = {
+            "vol_24h": r.get("vol_24h", r.get("volume_24h")),
+            "reserve": r.get("reserve", r.get("reserve_usd")),
+            "buy_pct": r.get("buy_pct", 0),
+            "turnover": r.get("turnover", 0),
+            "bs_ratio": r.get("bs_ratio", 1.0),
+            "price_chg": r.get("price_chg"),
+            "liq_source": r.get("liq_source", "liq_data"),
+            "liq_as_of": r.get("liq_as_of", today),
+            "liq_status": "OK",
+        }
+        if _lc and _la:
+            liq_by_phys[(_lc, _la)] = _rec
+        if _la and _la not in liq_by_addr:
+            liq_by_addr[_la] = _rec
+        if _ls and _ls not in liq_map:
+            liq_map[_ls] = _rec
+
+    # 动态加载 select.db 原生库全量代币行情兜底（按 (chain, token_address) 物理键 + 统一 vol_24h/reserve 键名）
+    gecko_fallback_phys = {}
     gecko_fallback_map = {}
     try:
         import sqlite3
         conn_sel = sqlite3.connect(f"file:{SRC_DB}?mode=ro", uri=True, timeout=10)
+        conn_sel.execute("PRAGMA query_only=ON")
         conn_sel.row_factory = sqlite3.Row
-        g_rows = conn_sel.execute("SELECT LOWER(token_address) as addr, reserve_usd, volume_24h FROM gecko_market_data WHERE scan_time >= datetime('now', '-3 days') ORDER BY scan_time DESC").fetchall()
+        g_rows = conn_sel.execute(
+            "SELECT LOWER(COALESCE(chain, '')) AS ch, LOWER(token_address) AS addr, "
+            "reserve_usd, volume_24h, buy_tx_pct, scan_time "
+            "FROM gecko_market_data WHERE scan_time >= datetime('now', '-3 days') ORDER BY scan_time DESC"
+        ).fetchall()
         for g in g_rows:
-            a = g["addr"]
-            r_u = float(g["reserve_usd"] or 0)
-            v_u = float(g["volume_24h"] or 0)
+            ch_g = str(g["ch"] or "").strip().lower()
+            a = str(g["addr"] or "").strip().lower()
+            r_u = float(g["reserve_usd"] or 0.0)
+            v_u = float(g["volume_24h"] or 0.0)
+            b_p = float(g["buy_tx_pct"] or 0.0) if g["buy_tx_pct"] is not None else 0.0
             if r_u > 5e7 and v_u < max(5000.0, r_u * 1e-4):
                 continue
+            item_g = {
+                "vol_24h": v_u,
+                "reserve": r_u,
+                "volume_24h": v_u,
+                "reserve_usd": r_u,
+                "buy_pct": b_p,
+                "turnover": round(v_u / r_u * 100.0, 2) if r_u > 0 else 0.0,
+                "bs_ratio": 1.0,
+                "liq_source": "gecko_market_data_fallback",
+                "liq_as_of": str(g["scan_time"] or ""),
+                "liq_status": "OK",
+            }
+            if ch_g and a and (ch_g, a) not in gecko_fallback_phys:
+                gecko_fallback_phys[(ch_g, a)] = item_g
             if a and a not in gecko_fallback_map:
-                gecko_fallback_map[a] = {"reserve_usd": r_u, "volume_24h": v_u}
+                gecko_fallback_map[a] = item_g
         conn_sel.close()
-    except Exception as e:
+    except Exception:
         pass
 
     count = 0
@@ -1170,6 +1222,37 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
             if rolling is not None and ret_72h is not None:
                 resilience = rolling / max((1.0 - ret_72h / 100.0), 0.01)
 
+            # P0-3A: 物理键优先解析行情 + 接入 gecko_fallback_map + 缺失显式留 NULL/MISSING（禁填假 0）
+            eff_liq = None
+            if isinstance(liq, dict) and (liq.get("vol_24h") is not None or liq.get("reserve") is not None or liq.get("volume_24h") is not None or liq.get("reserve_usd") is not None):
+                eff_liq = {
+                    "vol_24h": liq.get("vol_24h", liq.get("volume_24h")),
+                    "reserve": liq.get("reserve", liq.get("reserve_usd")),
+                    "buy_pct": liq.get("buy_pct", 0),
+                    "turnover": liq.get("turnover", 0),
+                    "bs_ratio": liq.get("bs_ratio", 1.0),
+                    "price_chg": liq.get("price_chg"),
+                    "liq_source": liq.get("liq_source", "liq_data"),
+                    "liq_as_of": liq.get("liq_as_of", today),
+                    "liq_status": liq.get("liq_status", "OK"),
+                }
+            if eff_liq is None and _chain_val and _al:
+                eff_liq = liq_by_phys.get((_chain_val, _al)) or gecko_fallback_phys.get((_chain_val, _al))
+            if eff_liq is None and _al and (_al not in multi_chain_addrs):
+                eff_liq = liq_by_addr.get(_al) or gecko_fallback_map.get(_al)
+            if eff_liq is None:
+                eff_liq = {
+                    "vol_24h": None,
+                    "reserve": None,
+                    "buy_pct": None,
+                    "turnover": None,
+                    "bs_ratio": None,
+                    "price_chg": None,
+                    "liq_source": "NONE",
+                    "liq_as_of": "",
+                    "liq_status": "MISSING_MARKET_DATA",
+                }
+
             sumdb.execute("""
                 INSERT OR REPLACE INTO token_history
                 (computed_date, token_address, token_symbol, signal_first_seen,
@@ -1180,8 +1263,9 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                  volume_24h, reserve_usd, buy_tx_pct, turnover_ratio, mdd,
                  retention_24h, retention_72h, top10_delta_24h, top10_delta_72h,
                  pnl_ratio, bs_ratio_24h, whale_divergence, concentration, macro_score, micro_score,
-                 rolling_7d_ret, alpha_ret, peak_return, resilience_index, chain)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 rolling_7d_ret, alpha_ret, peak_return, resilience_index, chain,
+                 liq_source, liq_as_of, liq_status)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 today, addr, sym, bt.get("date") if bt else None,
                 bt.get("signal", "NONE") if bt else "NONE",
@@ -1194,14 +1278,14 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                 mig.get("top10_now"), mig.get("top10_delta_7d"),
                 mig.get("acc_now", 0), mig.get("acc_delta_7d", 0),
                 ts.get("slope"), ts.get("sigma"), ts.get("consec_acc", 0),
-                liq.get("vol_24h", 0), liq.get("reserve", 0),
-                liq.get("buy_pct", 0), liq.get("turnover", 0),
+                eff_liq.get("vol_24h"), eff_liq.get("reserve"),
+                eff_liq.get("buy_pct"), eff_liq.get("turnover"),
                 bt.get("mdd") if bt else None,
                 mig.get("retention_24h"), mig.get("retention_72h"),
                 mig.get("top10_delta_24h"), mig.get("top10_delta_72h"),
                 calc_pnl_ratio(sumdb, addr),
-                liq.get("bs_ratio", 1.0),
-                evaluate_whale_divergence(liq.get("price_chg"), mig.get("top10_delta_24h")),
+                eff_liq.get("bs_ratio"),
+                evaluate_whale_divergence(eff_liq.get("price_chg"), mig.get("top10_delta_24h")),
                 dt.get("concentration") if dt else None,
                 dt.get("macro_score") if dt else None,
                 dt.get("micro_score") if dt else None,
@@ -1210,6 +1294,9 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                 bt.get("peak_return") if bt else None,
                 resilience,
                 _chain_val,
+                eff_liq.get("liq_source"),
+                eff_liq.get("liq_as_of"),
+                eff_liq.get("liq_status"),
             ))
             count += 1
             written_addrs.add(addr)
