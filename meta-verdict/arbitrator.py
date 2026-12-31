@@ -3,6 +3,7 @@ meta-verdict 仲裁引擎 (Master Cockpit 双轨分流与风控增强版 — 接
 5 引擎投票 → 加权积分 → CEX 资金流拟合 → 统一排名 + 生命周期状态机 + 轧空/真金双轨分流
 """
 from __future__ import annotations
+import json
 import math
 import os
 import logging
@@ -129,35 +130,53 @@ class MetaResult:
     hold_delta_72h_clean_pct: float | None = None
     cohort_inter_cnt:         int = 0
 
+    # P0-1 / P0-3: 结构化原子归因、同刻无穿越行情与影子评估列（绝不影响旧 8 列）
+    gate_atoms:               list = field(default_factory=list)
+    gate_atoms_json:          str = "[]"
+    price_as_of_ts:           str | None = None
+    ret_24h_asof:             float | None = None
+    rolling_7d_ret_strict:    float | None = None
+    drawdown_30d_pct:         float | None = None
+    shadow_gate_status:       str = "NOT_EVALUATED"
+    shadow_verdict_v2:        str = "NOT_EVALUATED"
+    cex_qty_net_flow_usd:     float | None = None
+    cex_val_drift_usd:        float | None = None
+    cex_flow_basis:           str = "NOT_EVALUATED"
+    cex_window_min_h:         float | None = None
+    cex_window_max_h:         float | None = None
+    cex_exchange_count:       int | None = None
+
 
 # ── 全局 CEX 资金流缓存与 Watchdog 熔断机制 ──
 _cex_flow_cache = None
 _cex_flow_cache_time = 0.0
+_cex_flow_cache_path = None
 _cex_flow_status = "NOT_LOADED"
 _macro_info = {}
 
 
 def load_cex_flow_data(src_db_path: str = None) -> tuple[dict[str, dict], dict[str, float], str]:
     """
-    从 select.db 加载 CEX 资金流全网拟合快照 (带 Watchdog 超时熔断机制)
+    从 select.db 只读加载 CEX 资金流全网拟合快照 (带 Watchdog 超时熔断机制与新列动态兼容)
     返回: (token_flows, macro_info, status_code)
     """
-    global _cex_flow_cache, _cex_flow_cache_time, _cex_flow_status, _macro_info
+    global _cex_flow_cache, _cex_flow_cache_time, _cex_flow_cache_path, _cex_flow_status, _macro_info
     
     # 软开关检测
     if not getattr(config, "CEX_FLOW_ENABLED", True):
         return {}, {}, "DISABLED"
 
-    db_path = src_db_path or getattr(config, "SRC_DB_PATH", "/opt/select-coin/data/select.db")
+    db_path = src_db_path or os.environ.get("SRC_DB_PATH") or getattr(config, "SRC_DB_PATH", "/opt/select-coin/data/select.db")
     if not os.path.exists(db_path):
         return {}, {}, "SOURCE_MISSING"
 
     now_ts = datetime.now().timestamp()
-    if _cex_flow_cache is not None and (now_ts - _cex_flow_cache_time) < 300.0:
+    if _cex_flow_cache is not None and _cex_flow_cache_path == db_path and (now_ts - _cex_flow_cache_time) < 300.0:
         return _cex_flow_cache, _macro_info, _cex_flow_status
 
     try:
-        conn = sqlite3.connect(db_path, timeout=10.0)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+        conn.execute("PRAGMA query_only=ON")
         conn.row_factory = sqlite3.Row
 
         # 检查表是否存在
@@ -191,16 +210,26 @@ def load_cex_flow_data(src_db_path: str = None) -> tuple[dict[str, dict], dict[s
             _cex_flow_status = "SOURCE_STALE"
             return {}, {}, "SOURCE_STALE"
 
+        # 动态探测 cex_flow_snapshots 扩展列（兼容新旧 Schema）
+        cf_cols = {r[1] for r in conn.execute("PRAGMA table_info(cex_flow_snapshots)").fetchall()}
+        opt_cols = [c for c in ("qty_net_flow_usd", "valuation_drift_usd", "window_min_h", "window_max_h", "exchange_count", "flow_basis") if c in cf_cols]
+        sel_cols = "item_name, inflow_usd, outflow_usd, net_flow_usd, tx_count, ticket_avg_usd"
+        if opt_cols:
+            sel_cols = sel_cols + ", " + ", ".join(opt_cols)
+
         # 读取代币资金流
-        token_rows = conn.execute("""
-            SELECT item_name, inflow_usd, outflow_usd, net_flow_usd, tx_count, ticket_avg_usd
+        token_rows = conn.execute(f"""
+            SELECT {sel_cols}
             FROM cex_flow_snapshots
             WHERE batch_date = ? AND category = 'TOKEN'
         """, (batch_date_str,)).fetchall()
 
         token_map = {}
         for r in token_rows:
-            token_map[r["item_name"].upper()] = dict(r)
+            d_row = dict(r)
+            if not d_row.get("flow_basis"):
+                d_row["flow_basis"] = "TX_OBSERVED" if ((d_row.get("tx_count") or 0) > 0 or (d_row.get("ticket_avg_usd") or 0) > 0) else "VALUATION_DIFF_PROXY"
+            token_map[r["item_name"].upper()] = d_row
 
         # 读取宏观资金流并计算稳定币潮汐
         macro_rows = conn.execute("""
@@ -227,6 +256,7 @@ def load_cex_flow_data(src_db_path: str = None) -> tuple[dict[str, dict], dict[s
         _cex_flow_cache = token_map
         _macro_info = macro_data
         _cex_flow_cache_time = now_ts
+        _cex_flow_cache_path = db_path
         _cex_flow_status = "OK"
         logger.info("CEX 资金流快照载入完成: %s (代币数 %d, 稳定币潮汐 $%.2fM)",
                     batch_date_str, len(token_map), macro_data["stablecoin_tide"] / 1e6)
@@ -324,7 +354,7 @@ def determine_confidence_tier(token: TokenEngineData, score: float, hits: int, c
     return "L3-Watch"
 
 
-def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Connection = None, scan_time: str = "") -> MetaResult:
+def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Connection = None, scan_time: str = "", dup_symbols: set[str] | None = None) -> MetaResult:
     """单代币加权积分仲裁 (穿透 CEX 资金流全网拟合与 Watchdog 熔断)"""
     t = token
     sym = t.token_symbol.upper() if t.token_symbol else ""
@@ -456,7 +486,9 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     res.meta_score = round(raw_total, 2)
     res.engine_hits = sum(1 for s in [res.master_score, res.opus_score, res.unified_score, res.whale_score, res.cb_score] if s > 0)
 
-    # ── 2.1 CEX 资金流拟合集成 (穿透与拟合) ──
+    # ── 2.1 CEX 资金流拟合集成 (保持 cex_flow_status 判定不变以保 P0 零漂移，诚实化口径文本) ──
+    dup_set = {s.upper() for s in (dup_symbols or set())}
+    is_dup_sym = bool(sym and sym in dup_set)
     token_flows, macro_data, flow_status = load_cex_flow_data()
     flow_info = token_flows.get(sym) if token_flows else None
     
@@ -464,31 +496,59 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         res.cex_flow_net_usd = flow_info.get("net_flow_usd", 0.0)
         res.cex_flow_in_usd = flow_info.get("inflow_usd", 0.0)
         res.cex_flow_out_usd = flow_info.get("outflow_usd", 0.0)
-        res.cex_flow_tx_cnt = flow_info.get("tx_count", 0)
+        res.cex_flow_tx_cnt = flow_info.get("tx_count", 0) or 0
+        res.cex_qty_net_flow_usd = flow_info.get("qty_net_flow_usd")
+        res.cex_val_drift_usd = flow_info.get("valuation_drift_usd")
+        res.cex_window_min_h = flow_info.get("window_min_h")
+        res.cex_window_max_h = flow_info.get("window_max_h")
+        res.cex_exchange_count = flow_info.get("exchange_count")
+        _basis = flow_info.get("flow_basis") or "VALUATION_DIFF_PROXY"
+        res.cex_flow_basis = f"{_basis}|SYMBOL_AGG_UNMAPPED" if is_dup_sym else _basis
+        _basis_zh = "币量流" if _basis == "QTY_DELTA_MIDPRICE" else ("链上交易" if _basis == "TX_OBSERVED" else "估值差代理")
+        if is_dup_sym:
+            _basis_zh = f"{_basis_zh}|SYMBOL_AGG_UNMAPPED"
 
-        # 净流动状态判定: net < 0 代表提现流出(利多吸筹); net > 0 代表充值流入(抛售风险)
+        _qty_vs_val_conflict = (
+            res.cex_qty_net_flow_usd is not None
+            and ((res.cex_qty_net_flow_usd < 0 and res.cex_flow_net_usd > 0) or (res.cex_qty_net_flow_usd > 0 and res.cex_flow_net_usd < 0))
+        )
+        if _qty_vs_val_conflict:
+            _basis_zh = f"{_basis_zh}|币量流与估值差反向"
+
+        # 净流动状态判定保留原逻辑以保 P0 冻结 8 列 100% 零漂移
         if res.cex_flow_net_usd <= -500_000.0:
             res.cex_flow_status = "OUTFLOW_ACC"
-            res.cex_flow_desc = f"-${abs(res.cex_flow_net_usd)/1e6:.2f}M (净提现)"
+            res.cex_flow_desc = f"-${abs(res.cex_flow_net_usd)/1e6:.2f}M (净流出/{_basis_zh})"
         elif res.cex_flow_net_usd >= 1_000_000.0 or res.cex_flow_in_usd >= 5_000_000.0:
             res.cex_flow_status = "INFLOW_DUMP"
-            res.cex_flow_desc = f"+${res.cex_flow_net_usd/1e6:.2f}M (充值抛压)"
+            res.cex_flow_desc = f"+${res.cex_flow_net_usd/1e6:.2f}M (充值抛压/{_basis_zh})"
         else:
             res.cex_flow_status = "NEUTRAL"
             if abs(res.cex_flow_net_usd) >= 1e5:
-                res.cex_flow_desc = f"{res.cex_flow_net_usd/1e6:+.2f}M"
+                res.cex_flow_desc = f"{res.cex_flow_net_usd/1e6:+.2f}M ({_basis_zh})"
             else:
-                res.cex_flow_desc = f"{res.cex_flow_net_usd/1e3:+.0f}K"
+                res.cex_flow_desc = f"{res.cex_flow_net_usd/1e3:+.0f}K ({_basis_zh})"
     else:
         res.cex_flow_status = flow_status if flow_status in ("SOURCE_STALE", "DISABLED") else "NEUTRAL"
-        res.cex_flow_desc = "数据熔断" if flow_status == "SOURCE_STALE" else "— (平稳)"
+        if flow_status == "SOURCE_STALE":
+            res.cex_flow_desc = "数据熔断"
+            res.cex_flow_basis = "SOURCE_STALE"
+        else:
+            res.cex_flow_desc = "NOT_EVALUATED (无CEX映射)"
+            res.cex_flow_basis = "SYMBOL_AGG_UNMAPPED" if is_dup_sym else "NOT_EVALUATED"
 
-    # ── 2.2 P2 出货风控与看涨纠偏雷达 ──
+    # ── 2.2 P2 出货风控与结构化原子归因（零改动惩罚数值以保 P0 零漂移）──
     _dump_penalty = 0.0
     _c_pen = 0.0
     _o_pen = 0.0
     _cex_only_pen = 0.0
     _dump_reasons = []
+    _gate_atoms = []
+    _ref_date = getattr(t, "price_ref_date", None)
+    _ref_age = getattr(t, "price_ref_age_days", None)
+    _as_of_ts = scan_time or getattr(t, "price_as_of_ts", None)
+    _ref_tag = f"cum@{_ref_date}(age={_ref_age}d)" if _ref_date else "cum@UNKNOWN"
+    _ref_disp = f", 基准{_ref_date}/{_ref_age}d" if (_ref_date and _ref_age is not None) else (f", 基准{_ref_date}" if _ref_date else "")
 
     # 维度 A: 价格偏离连续平滑惩罚算子
     if t.price_now_ret is not None and t.price_now_ret <= -30.0:
@@ -496,10 +556,18 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         ratio = min(1.0, (p_loss - 30.0) / (70.0 - 30.0))
         p_pen = round(1.0 + 2.0 * ratio, 2)
         _dump_penalty += p_pen
+        _gate_atoms.append({
+            "code": "CUM_PRICE_LOSS_PEN",
+            "actual": round(float(t.price_now_ret), 2),
+            "threshold": -30.0,
+            "window": _ref_tag,
+            "as_of": _as_of_ts,
+            "penalty": p_pen,
+        })
         if p_pen >= 2.5:
-            _dump_reasons.append(f"信号暴跌巨亏({t.price_now_ret:+.1f}%)")
+            _dump_reasons.append(f"信号累计暴跌({t.price_now_ret:+.1f}%{_ref_disp})")
         else:
-            _dump_reasons.append(f"严重价格偏离({t.price_now_ret:+.1f}%)")
+            _dump_reasons.append(f"累计价格偏离({t.price_now_ret:+.1f}%{_ref_disp})")
 
     # 维度 B: 72h 同源队列持仓衰减
     if t.hold_delta_72h_pct is not None and t.acc_count_latest >= 10 and t.hold_delta_72h_pct <= -5.0:
@@ -508,6 +576,14 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         c_pen = round(0.5 + 1.0 * ratio, 2)
         _c_pen = c_pen
         _dump_penalty += c_pen
+        _gate_atoms.append({
+            "code": "COHORT_72H_DECAY",
+            "actual": round(float(t.hold_delta_72h_pct), 2),
+            "threshold": -5.0,
+            "window": "72h_cohort",
+            "as_of": _as_of_ts,
+            "penalty": c_pen,
+        })
         if c_pen >= 1.3:
             _dump_reasons.append(f"72h持仓断崖抛售({t.hold_delta_72h_pct:+.1f}%)")
         elif c_pen >= 0.9:
@@ -521,6 +597,14 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         o_pen = round(0.5 + 1.0 * ratio, 2)
         _o_pen = o_pen
         _dump_penalty += o_pen
+        _gate_atoms.append({
+            "code": "OPUS_DIST_CONF",
+            "actual": round(float(t.opus_dist_conf), 2),
+            "threshold": 30.0,
+            "window": "latest_opus",
+            "as_of": _as_of_ts,
+            "penalty": o_pen,
+        })
         _dump_reasons.append(f"opus出货({t.opus_verdict},{t.opus_dist_conf:.0f}%)")
 
     # 维度 D: 诱多套牢背离算子 (BDC)
@@ -530,17 +614,66 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         opus_factor = 0.5 + 0.5 * (t.opus_dist_conf / 100.0 if t.opus_verdict in ("SLOW_DISTRIBUTION", "DISTRIBUTING") else 0.0)
         bdc = round(p_loss_ratio * (1.0 - math.exp(-h_gain / 10.0) if h_gain > 0 else 0.5) * opus_factor, 2)
         if bdc >= 0.35 and t.hold_delta_72h_pct is not None and t.hold_delta_72h_pct >= 0:
+            _gate_atoms.append({
+                "code": "BDC_DIVERGENCE",
+                "actual": bdc,
+                "threshold": 0.35,
+                "window": "72h_vs_cum",
+                "as_of": _as_of_ts,
+                "penalty": 0.0,
+            })
             _dump_reasons.append(f"诱多套牢背离(BDC={bdc:.2f},局部持币{t.hold_delta_72h_pct:+.1f}% vs 破位{t.price_now_ret:+.1f}%)")
 
-    # ── 维度 E: CEX 暴增充值与严重破位一票否决拦截（纯客观数据判别，无代币黑名单）──
+    # ── 维度 E: 逐个原子拆开写入（未命中 CEX_INFLOW_DUMP 严禁出现 CEX充值 / 充值抛压 / 充值套现）──
     is_breakdown = False
     if t.price_now_ret is not None and t.price_now_ret <= -18.0:
-        if res.cex_flow_status == "INFLOW_DUMP" or t.vl_ratio > 12.0 or t.price_now_ret <= -50.0:
+        hit_cex_inflow = (res.cex_flow_status == "INFLOW_DUMP")
+        hit_vl = (t.vl_ratio > 12.0)
+        hit_drop50 = (t.price_now_ret <= -50.0)
+        if hit_cex_inflow or hit_vl or hit_drop50:
             is_breakdown = True
             _dump_penalty += 2.50
             ret_disp = f"{t.price_now_ret:+.1f}%"
-            _dump_reasons.append(f"CEX充值抛压或致命破位({ret_disp})")
+            _pen_assigned = False
+            if hit_cex_inflow:
+                _gate_atoms.append({
+                    "code": "CEX_INFLOW_DUMP",
+                    "actual": round(float(res.cex_flow_net_usd), 2),
+                    "threshold": 1000000.0,
+                    "window": f"{res.cex_window_min_h or 18}-{res.cex_window_max_h or 30}h",
+                    "as_of": _as_of_ts,
+                    "penalty": 2.50,
+                    "basis": res.cex_flow_basis,
+                })
+                _pen_assigned = True
+                _cex_note = f", basis={res.cex_flow_basis}"
+                if res.cex_qty_net_flow_usd is not None and ((res.cex_qty_net_flow_usd < 0 and res.cex_flow_net_usd > 0) or (res.cex_qty_net_flow_usd > 0 and res.cex_flow_net_usd < 0)):
+                    _cex_note += ", 币量流与估值差反向"
+                _dump_reasons.append(f"CEX充值净流入(+${res.cex_flow_net_usd/1e6:.2f}M{_cex_note})")
+            if hit_vl:
+                _gate_atoms.append({
+                    "code": "VL_RATIO_HIGH",
+                    "actual": round(float(t.vl_ratio), 2),
+                    "threshold": 12.0,
+                    "window": "24h",
+                    "as_of": _as_of_ts,
+                    "penalty": 0.0 if _pen_assigned else 2.50,
+                })
+                _pen_assigned = True
+                _dump_reasons.append(f"高换手异常(V/L={t.vl_ratio:.1f}x)")
+            if hit_drop50:
+                _gate_atoms.append({
+                    "code": "CUM_PRICE_DROP_50",
+                    "actual": round(float(t.price_now_ret), 2),
+                    "threshold": -50.0,
+                    "window": _ref_tag,
+                    "as_of": _as_of_ts,
+                    "penalty": 0.0 if _pen_assigned else 2.50,
+                })
+                _dump_reasons.append(f"累计收益破位({ret_disp}, 仅价格规则)")
 
+    res.gate_atoms = _gate_atoms
+    res.gate_atoms_json = json.dumps(_gate_atoms, ensure_ascii=False)
     if _dump_penalty > 0:
         res.meta_score = round(res.meta_score - _dump_penalty, 2)
         res.dump_penalty = round(_dump_penalty, 2)
@@ -556,6 +689,28 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     res.price_ref_age_days = getattr(t, "price_ref_age_days", None)
     res.rolling_7d_ret = getattr(t, "rolling_7d_ret", None)
     res.acc_count_latest = t.acc_count_latest
+    # 透传同刻无穿越行情并计算影子门禁 v2（绝不影响旧 8 列）
+    res.price_as_of_ts = getattr(t, "price_as_of_ts", None)
+    res.ret_24h_asof = getattr(t, "ret_24h_asof", None)
+    res.rolling_7d_ret_strict = getattr(t, "rolling_7d_ret_strict", None)
+    res.drawdown_30d_pct = getattr(t, "drawdown_30d_pct", None)
+    try:
+        from asof_price_metrics import evaluate_drawdown_gate_v2
+        _shadow_res = evaluate_drawdown_gate_v2(
+            {
+                "rolling_7d_ret_strict": res.rolling_7d_ret_strict,
+                "drawdown_30d_pct": res.drawdown_30d_pct,
+            },
+            cex_qty_net_flow_usd=res.cex_qty_net_flow_usd,
+            vl_ratio=t.vl_ratio,
+            cum_ret=t.price_now_ret,
+            acc_hold_pct=getattr(t, "acc_hold_pct", None),
+        )
+        res.shadow_gate_status = _shadow_res["shadow_gate_status"]
+        res.shadow_verdict_v2 = _shadow_res["shadow_verdict_v2"]
+    except Exception:
+        res.shadow_gate_status = "NOT_EVALUATED"
+        res.shadow_verdict_v2 = "NOT_EVALUATED"
 
     # C2-2/V1 正交纯链上筹码分与 verdict（剥离 p_pen 与 -50% 价格破位扣分，保留 opus_score - _o_pen 幅度防 DIST=0 致盲）
     if res.cex_flow_status == "INFLOW_DUMP":

@@ -62,31 +62,86 @@ def connect(path, readonly=False):
 # ══════════════════════════════════════════════════════════════
 # 辅助: 查找信号首次出现时间（P-FIX 核心）
 # ══════════════════════════════════════════════════════════════
-def find_first_signal(sumdb, token_symbol, token_address):
-    """从 meta_snapshots / unified_results 找信号首次出现时间，替代 watchlist.last_updated"""
-    # 优先: meta_snapshots 中首次 ACC
-    r = sumdb.execute(
-        "SELECT MIN(scan_time) FROM meta_snapshots WHERE token_symbol=? AND meta_verdict='ACC'",
-        (token_symbol,)
-    ).fetchone()
-    if r and r[0]:
-        return r[0]
+def find_first_signal(sumdb, token_symbol, token_address, chain=""):
+    """按物理键 (chain, lower(token_address)) 优先找信号首次出现时间；仅地址无匹配且非重名时才按 symbol 兜底。"""
+    addr_low = (token_address or "").strip().lower()
+    ch_low = (chain or "").strip().lower()
 
-    # 次选: unified_results 中首次 DIAMOND/STRONG_ACC
-    r = sumdb.execute(
-        "SELECT MIN(scan_time) FROM unified_results WHERE token_address=? AND verdict IN ('DIAMOND','STRONG_ACC')",
-        (token_address,)
-    ).fetchone()
-    if r and r[0]:
-        return r[0]
+    ms_cols = {c[1] for c in sumdb.execute("PRAGMA table_info(meta_snapshots)").fetchall()}
+    ur_cols = {c[1] for c in sumdb.execute("PRAGMA table_info(unified_results)").fetchall()}
 
-    # 再次: unified_results 中任意非 NEUTRAL
-    r = sumdb.execute(
-        "SELECT MIN(scan_time) FROM unified_results WHERE token_address=? AND verdict != 'NEUTRAL'",
-        (token_address,)
-    ).fetchone()
-    if r and r[0]:
-        return r[0]
+    if addr_low and "token_address" in ms_cols:
+        if ch_low and "chain" in ms_cols:
+            r = sumdb.execute(
+                "SELECT MIN(scan_time) FROM meta_snapshots "
+                "WHERE LOWER(token_address)=? AND LOWER(COALESCE(chain,''))=? AND meta_verdict='ACC'",
+                (addr_low, ch_low),
+            ).fetchone()
+            if r and r[0]:
+                return r[0]
+        elif not ch_low:
+            r = sumdb.execute(
+                "SELECT MIN(scan_time) FROM meta_snapshots "
+                "WHERE LOWER(token_address)=? AND meta_verdict='ACC'",
+                (addr_low,),
+            ).fetchone()
+            if r and r[0]:
+                return r[0]
+
+    if addr_low and "token_address" in ur_cols:
+        if ch_low and "chain" in ur_cols:
+            r = sumdb.execute(
+                "SELECT MIN(scan_time) FROM unified_results "
+                "WHERE LOWER(token_address)=? AND LOWER(COALESCE(chain,''))=? "
+                "AND verdict IN ('DIAMOND','STRONG_ACC')",
+                (addr_low, ch_low),
+            ).fetchone()
+            if r and r[0]:
+                return r[0]
+        elif not ch_low:
+            r = sumdb.execute(
+                "SELECT MIN(scan_time) FROM unified_results "
+                "WHERE LOWER(token_address)=? AND verdict IN ('DIAMOND','STRONG_ACC')",
+                (addr_low,),
+            ).fetchone()
+            if r and r[0]:
+                return r[0]
+
+        if ch_low and "chain" in ur_cols:
+            r = sumdb.execute(
+                "SELECT MIN(scan_time) FROM unified_results "
+                "WHERE LOWER(token_address)=? AND LOWER(COALESCE(chain,''))=? "
+                "AND verdict != 'NEUTRAL'",
+                (addr_low, ch_low),
+            ).fetchone()
+            if r and r[0]:
+                return r[0]
+        elif not ch_low:
+            r = sumdb.execute(
+                "SELECT MIN(scan_time) FROM unified_results "
+                "WHERE LOWER(token_address)=? AND verdict != 'NEUTRAL'",
+                (addr_low,),
+            ).fetchone()
+            if r and r[0]:
+                return r[0]
+
+    if token_symbol and "token_symbol" in ms_cols:
+        is_dup = False
+        if "token_address" in ms_cols:
+            ch_expr = "LOWER(COALESCE(chain,'')) || ':' || " if "chain" in ms_cols else ""
+            cnt_row = sumdb.execute(
+                f"SELECT COUNT(DISTINCT {ch_expr}LOWER(COALESCE(token_address,''))) "
+                "FROM meta_snapshots WHERE UPPER(token_symbol)=UPPER(?)",
+                (token_symbol,),
+            ).fetchone()
+            is_dup = bool(cnt_row and cnt_row[0] and int(cnt_row[0]) > 1)
+        if not is_dup:
+            r = sumdb.execute(
+                "SELECT MIN(scan_time) FROM meta_snapshots WHERE UPPER(token_symbol)=UPPER(?) AND meta_verdict='ACC'",
+                (token_symbol,),
+            ).fetchone()
+            if r and r[0]:
+                return r[0]
 
     return None
 
@@ -96,8 +151,10 @@ def find_first_signal(sumdb, token_symbol, token_address):
 # ══════════════════════════════════════════════════════════════
 def backtest_watchlist(src, sumdb):
     """watchlist DIAMOND/RED/YELLOW 信号后 7d/14d/至今 收益"""
-    tokens = sumdb.execute("""
-        SELECT token_address, token_symbol, signal_level, last_updated
+    wl_cols = {c[1] for c in sumdb.execute("PRAGMA table_info(watchlist)").fetchall()}
+    sel_ch = ", chain" if "chain" in wl_cols else ", '' AS chain"
+    tokens = sumdb.execute(f"""
+        SELECT token_address, token_symbol, signal_level, last_updated{sel_ch}
         FROM watchlist WHERE signal_level IN ('DIAMOND','RED','YELLOW')
     """).fetchall()
 
@@ -112,8 +169,9 @@ def backtest_watchlist(src, sumdb):
         addr = t["token_address"]
         sym = t["token_symbol"]
 
-        # P-FIX: 用 find_first_signal 替代 last_updated
-        first_seen = find_first_signal(sumdb, sym, addr)
+        ch = t["chain"] if "chain" in t.keys() else ""
+        # P-FIX: 按物理键 (chain, addr) 查 find_first_signal
+        first_seen = find_first_signal(sumdb, sym, addr, chain=ch)
         if not first_seen:
             first_seen = t["last_updated"]
 
@@ -129,14 +187,14 @@ def backtest_watchlist(src, sumdb):
             continue
 
         resolved = resolve_signal_backtest_prices(
-            src, sumdb, addr, sym, sd, gecko_min_time=gecko_min_time, now_dt=now_dt
+            src, sumdb, addr, sym, sd, gecko_min_time=gecko_min_time, now_dt=now_dt, chain=ch
         )
         if resolved["entry"] is None:
             truncated_no_entry += 1
             continue
 
         r = {
-            "symbol": sym, "signal": t["signal_level"],
+            "symbol": sym, "chain": ch, "signal": t["signal_level"],
             "date": sig_date[:10], "entry": resolved["entry"],
             "entry_source": resolved["entry_source"],
             "ret_1d": resolved["ret_1d"],
@@ -263,9 +321,17 @@ def migration_analysis(src, sumdb):
     d14 = (now - timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
 
     s3_sql = _hr_s3_valid_clause(src)
-    tokens = src.execute(
-        f"SELECT DISTINCT token_address FROM bubblemap_holders WHERE 1=1{s3_sql}"
-    ).fetchall()
+    bh_cols = {c[1] for c in src.execute("PRAGMA table_info(bubblemap_holders)").fetchall()}
+    has_bh_chain = "chain" in bh_cols
+    has_bh_amt = "hold_amount" in bh_cols
+    if has_bh_chain:
+        tokens = src.execute(
+            f"SELECT DISTINCT chain, token_address FROM bubblemap_holders WHERE 1=1{s3_sql}"
+        ).fetchall()
+    else:
+        tokens = src.execute(
+            f"SELECT '' AS chain, token_address FROM (SELECT DISTINCT token_address FROM bubblemap_holders WHERE 1=1{s3_sql})"
+        ).fetchall()
 
     sym_map = {}
     for r in sumdb.execute("SELECT token_address, token_symbol FROM watchlist"):
@@ -314,34 +380,84 @@ def migration_analysis(src, sumdb):
             "acc_now": new_acc, "acc_delta": new_acc - old_acc,
         }
 
+    def _calc_full_acc_and_reclass(src_c, addr_v, ch_v, latest_ts):
+        """P1-2: 计算同快照全池 is_accumulating=1 计数/占比(对齐 unified_results.acc_cnt) 与零余额变动重分类户数。"""
+        if has_bh_chain and ch_v:
+            where_tok = "chain=? AND token_address=?"
+            tok_args = (ch_v, addr_v)
+        else:
+            where_tok = "token_address=?"
+            tok_args = (addr_v,)
+        amt_sel = "hold_amount" if has_bh_amt else "NULL AS hold_amount"
+        cur_rows = src_c.execute(
+            f"SELECT wallet_address, hold_percentage, is_accumulating, {amt_sel} "
+            f"FROM bubblemap_holders WHERE {where_tok} AND snapshot_time=?{s3_sql}",
+            (*tok_args, latest_ts),
+        ).fetchall()
+        acc_cnt_full = sum(1 for r in cur_rows if int(r["is_accumulating"] or 0) == 1)
+        acc_pct_full = round(sum(float(r["hold_percentage"] or 0.0) for r in cur_rows if int(r["is_accumulating"] or 0) == 1), 4)
+        recls_cnt = None
+        if has_bh_amt:
+            prev_row = src_c.execute(
+                f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE {where_tok} AND snapshot_time<?{s3_sql}",
+                (*tok_args, latest_ts),
+            ).fetchone()
+            prev_ts = prev_row[0] if prev_row and prev_row[0] else None
+            if prev_ts:
+                prev_rows = src_c.execute(
+                    f"SELECT wallet_address, hold_amount, is_accumulating "
+                    f"FROM bubblemap_holders WHERE {where_tok} AND snapshot_time=?{s3_sql}",
+                    (*tok_args, prev_ts),
+                ).fetchall()
+                prev_map = {
+                    str(r["wallet_address"] or "").lower(): (float(r["hold_amount"] or 0.0), int(r["is_accumulating"] or 0))
+                    for r in prev_rows
+                }
+                recls_cnt = 0
+                for r in cur_rows:
+                    if int(r["is_accumulating"] or 0) != 1:
+                        continue
+                    w_k = str(r["wallet_address"] or "").lower()
+                    if w_k in prev_map and prev_map[w_k][1] == 0:
+                        if abs(float(r["hold_amount"] or 0.0) - prev_map[w_k][0]) <= 1e-9:
+                            recls_cnt += 1
+        return acc_cnt_full, acc_pct_full, recls_cnt
+
     results = []
     for t in tokens:
-        addr = t[0]
+        ch_t = t[0] or ""
+        addr = t[1]
         sym = sym_map.get(addr, "")
 
+        if has_bh_chain and ch_t:
+            _w_sql = "chain=? AND token_address=?"
+            _w_args = (ch_t, addr)
+        else:
+            _w_sql = "token_address=?"
+            _w_args = (addr,)
+
         latest = src.execute(
-            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=?{s3_sql}", (addr,)
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE {_w_sql}{s3_sql}", _w_args
         ).fetchone()[0]
         if not latest:
             continue
 
         old7 = src.execute(
-            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
-            (addr, d7)
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE {_w_sql} AND snapshot_time<=?{s3_sql}",
+            (*_w_args, d7)
         ).fetchone()[0]
         old14 = src.execute(
-            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
-            (addr, d14)
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE {_w_sql} AND snapshot_time<=?{s3_sql}",
+            (*_w_args, d14)
         ).fetchone()[0]
 
-        # V5: 24h/72h 快照
         old1 = src.execute(
-            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
-            (addr, d1)
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE {_w_sql} AND snapshot_time<=?{s3_sql}",
+            (*_w_args, d1)
         ).fetchone()[0]
         old3 = src.execute(
-            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE token_address=? AND snapshot_time<=?{s3_sql}",
-            (addr, d3)
+            f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE {_w_sql} AND snapshot_time<=?{s3_sql}",
+            (*_w_args, d3)
         ).fetchone()[0]
 
         r1 = _calc_retention(src, addr, latest, old1)
@@ -364,8 +480,12 @@ def migration_analysis(src, sumdb):
             except Exception:
                 pass
 
+        acc_cnt_full, acc_pct_full, recls_cnt = _calc_full_acc_and_reclass(src, addr, ch_t, latest)
         row = {
-            "symbol": sym, "addr": addr,
+            "symbol": sym, "addr": addr, "chain": ch_t,
+            "acc_count_full": acc_cnt_full,
+            "acc_hold_pct_full": acc_pct_full,
+            "reclassified_acc_cnt": recls_cnt,
             "retention_24h": r1["retention"] if r1 else None,
             "retention_72h": r3["retention"] if r3 else None,
             "top10_delta_24h": r1["top10_delta"] if r1 else None,
@@ -952,7 +1072,10 @@ def ensure_token_history_table(sumdb):
             whale_exited    INTEGER DEFAULT 0,
             top10_pct       REAL,
             top10_delta     REAL,
-            acc_count       INTEGER DEFAULT 0,
+            acc_count       INTEGER DEFAULT 0, -- Top100 非 CEX/合约留存子集语义（保持历史连续）
+            acc_count_full  INTEGER DEFAULT NULL, -- 同快照全池 is_accumulating=1 计数（对齐 unified_results.acc_cnt）
+            acc_hold_pct_full REAL DEFAULT NULL,  -- 同快照全池 is_accumulating=1 持仓占比和
+            reclassified_acc_cnt INTEGER DEFAULT NULL, -- 相对上一有效快照：余额未变却新获 is_accumulating=1 的户数
             acc_delta       INTEGER DEFAULT 0,
             score_slope     REAL,
             score_sigma     REAL,
@@ -1100,14 +1223,18 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
         except Exception:
             pass
 
-    # P0-3A: 新增行情来源/时效/缺失状态观测列（不重建旧唯一键，兼容老表）
-    for col, typedef in [("liq_source", "TEXT"), ("liq_as_of", "TEXT"), ("liq_status", "TEXT")]:
+    # P0-3A + P1-2: 新增行情来源观测列与全池/重分类分列（不重建旧唯一键，兼容老表）
+    for col, typedef in [("liq_source", "TEXT"), ("liq_as_of", "TEXT"), ("liq_status", "TEXT"),
+                         ("acc_count_full", "INTEGER DEFAULT NULL"),
+                         ("acc_hold_pct_full", "REAL DEFAULT NULL"),
+                         ("reclassified_acc_cnt", "INTEGER DEFAULT NULL")]:
         try:
             sumdb.execute(f"ALTER TABLE token_history ADD COLUMN {col} {typedef}")
         except Exception:
             pass
 
     # 索引化 (P0-3A: 物理键优先，字段名统一对齐 vol_24h / reserve)
+    mig_by_phys = {(str(r.get("chain") or "").strip().lower(), str(r.get("addr") or "").strip().lower()): r for r in mig_data if r.get("addr")}
     mig_map = {r["addr"]: r for r in mig_data if r.get("addr")}
     ts_map = {r["symbol"]: r for r in ts_data}
     liq_by_phys = {}
@@ -1264,8 +1391,9 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                  retention_24h, retention_72h, top10_delta_24h, top10_delta_72h,
                  pnl_ratio, bs_ratio_24h, whale_divergence, concentration, macro_score, micro_score,
                  rolling_7d_ret, alpha_ret, peak_return, resilience_index, chain,
-                 liq_source, liq_as_of, liq_status)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 liq_source, liq_as_of, liq_status,
+                 acc_count_full, acc_hold_pct_full, reclassified_acc_cnt)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 today, addr, sym, bt.get("date") if bt else None,
                 bt.get("signal", "NONE") if bt else "NONE",
@@ -1297,6 +1425,9 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                 eff_liq.get("liq_source"),
                 eff_liq.get("liq_as_of"),
                 eff_liq.get("liq_status"),
+                mig.get("acc_count_full") if mig else None,
+                mig.get("acc_hold_pct_full") if mig else None,
+                mig.get("reclassified_acc_cnt") if mig else None,
             ))
             count += 1
             written_addrs.add(addr)
@@ -1309,7 +1440,11 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
         addr = bt.get("addr", "")
         sym = bt["symbol"]
         dt = dt_map.get(addr.lower()) if (dt_map and addr) else None
-        _insert(addr, sym, bt, mig_map.get(addr, {}), ts_map.get(sym, {}), liq_map.get(sym, {}), dt, bt.get("chain", ""))
+        _bch = str(bt.get("chain") or "").strip().lower()
+        _mig_hit = mig_by_phys.get((_bch, str(addr).strip().lower())) if _bch else mig_map.get(addr, {})
+        if _mig_hit is None:
+            _mig_hit = mig_map.get(addr, {})
+        _insert(addr, sym, bt, _mig_hit, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, bt.get("chain", ""))
 
     # 2. 写入有迁移数据但无回测数据的代币
     for mig in mig_data:

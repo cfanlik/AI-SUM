@@ -3,6 +3,7 @@ price_fit_radar.py — 真实市场前向行情拟合与过热-衰减预警雷�
 基于 VPS 真实前向行情实证（N=20387，跨代币 N=171）构建的确定性物理校准模型
 """
 from __future__ import annotations
+import json
 import math
 from dataclasses import dataclass
 import sqlite3
@@ -73,6 +74,8 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
             ).fetchone()
             if row_p and row_p[0] is not None:
                 price_ret = round(float(row_p[0]), 2)
+                if getattr(res, "price_now_ret", None) is None:
+                    res.price_now_ret = price_ret
         except Exception:
             pass
 
@@ -90,6 +93,22 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
             res.gate_source = "GATE_0.5"
         if getattr(res, "price_drawdown_gate", "NOT_EVALUATED") in ("NOT_EVALUATED", "PASS", ""):
             res.price_drawdown_gate = "DECAY_70" if price_ret <= -70.0 else ("DECAY_50" if price_ret <= -50.0 else "WARN_15")
+        # 追加 Gate 0.5 原子原因并确保 dump_reasons 不留空（禁误导充值兜底）
+        _atoms = list(getattr(res, "gate_atoms", None) or [])
+        if not any(a.get("code") == "GATE_0.5_CUM_DROP" for a in _atoms):
+            _ref_d = getattr(res, "price_ref_date", None)
+            _atoms.append({
+                "code": "GATE_0.5_CUM_DROP",
+                "actual": round(float(price_ret), 2),
+                "threshold": -15.0,
+                "window": f"cum@{_ref_d}" if _ref_d else "cum@UNKNOWN",
+                "as_of": getattr(res, "price_as_of_ts", None),
+                "penalty": delta,
+            })
+        res.gate_atoms = _atoms
+        res.gate_atoms_json = json.dumps(_atoms, ensure_ascii=False)
+        if not getattr(res, "dump_reasons", ""):
+            res.dump_reasons = f"旧累计规则破位({price_ret:.1f}%, 仅价格规则)"
         final_score = round(max(0.0, res.meta_score + delta), 2)
         return FitCalibrationResult(
             token_address=res.token_address,

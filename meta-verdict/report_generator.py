@@ -157,33 +157,47 @@ def generate_report(
         f"",
         f"## 🚦 第一屏：全局红绿灯决策态势 (Executive Traffic Lights)",
         f"",
-        f"| 决策分类 | 代币 | 仲裁 / 校准分 | 市场真实现价 (24h/累计) | CEX 资金流拟合 (24h 净流) | 拟合生命周期 (Δfit) | 真实物理归因 | 推荐应对策略 |",
+        f"| 决策分类 | 代币 | 仲裁 / 校准分 (链上轨) | 现价 (24h/7d严格滚动 \\| 旧累计@基准日) | CEX 储备变化 (币量流/估值差代理) | 拟合生命周期 (Δfit / 影子v2) | 命中原子条件 | 推荐应对策略 |",
         f"| :--- | :--- | :---: | :---: | :---: | :---: | :--- | :--- |",
     ]
 
     def _render_s1_row(category: str, r, default_reason: str, default_strategy: str) -> str:
         tok_str = format_token_cell(r.token_symbol, r.chain)
-        score_pair = f"**{r.meta_score:.2f}** / **{getattr(r, 'calibrated_score', r.meta_score):.2f}**"
+        _cf_s = getattr(r, "chain_flow_score", None)
+        _cf_v = getattr(r, "chain_flow_verdict", "NOT_EVALUATED")
+        _cf_str = f"{_cf_s:.2f}/{_cf_v}" if _cf_s is not None else f"{_cf_v}"
+        score_pair = f"**{r.meta_score:.2f}** / **{getattr(r, 'calibrated_score', r.meta_score):.2f}** ({_cf_str})"
         
-        # 现价与累计收益
         p_val = getattr(r, "price_usd", 0.0) or getattr(r, "cb_gecko_price", 0.0)
         p_str = format_price(p_val) if p_val > 0 else "—"
+        _r24 = getattr(r, "ret_24h_asof", None)
+        _r7s = getattr(r, "rolling_7d_ret_strict", None)
+        _r24_s = f"{_r24:+.1f}%" if _r24 is not None else "N/A"
+        _r7_s = f"{_r7s:+.1f}%" if _r7s is not None else "N/A"
         ret_val = getattr(r, "price_now_ret", None)
-        if ret_val is not None:
-            price_disp = f"{p_str} ({ret_val:+.1f}%)"
-        else:
-            price_disp = p_str
+        _ref_d = getattr(r, "price_ref_date", None)
+        _ref_age = getattr(r, "price_ref_age_days", None)
+        _cum_s = f"{ret_val:+.1f}%" if ret_val is not None else "N/A"
+        if _ref_d and _ref_age is not None:
+            _cum_s = f"{_cum_s}@{_ref_d}/{_ref_age}d"
+        elif _ref_d:
+            _cum_s = f"{_cum_s}@{_ref_d}"
+        price_disp = f"{p_str} ({_r24_s}/{_r7_s} \\| 旧:{_cum_s})"
 
-        # CEX 资金流
-        cex_disp = getattr(r, "cex_flow_desc", "") or "— (平稳)"
+        cex_disp = getattr(r, "cex_flow_desc", "") or "NOT_EVALUATED (无CEX映射)"
 
-        # 拟合生命周期
         status = getattr(r, "lifecycle_status", "NORMAL")
         delta = getattr(r, "fit_score_delta", 0.0)
-        fit_disp = f"`{status}` ({delta:+.2f})"
+        _sh_st = getattr(r, "shadow_gate_status", "NOT_EVALUATED")
+        fit_disp = f"`{status}` ({delta:+.2f}) / 影:{_sh_st}"
 
-        # 物理归因与推荐策略
-        reason = getattr(r, "dump_reasons", "") if ("拦截" in category or "误判" in category or "死池" in category) and getattr(r, "dump_reasons", "") else default_reason
+        _raw_dump = getattr(r, "dump_reasons", "")
+        _atoms = getattr(r, "gate_atoms", None) or []
+        _atom_codes = ",".join(a.get("code", "") for a in _atoms if a.get("code"))
+        if "拦截" in category or "误判" in category or "死池" in category or "破位" in category:
+            reason = _raw_dump or (f"命中原子: {_atom_codes}" if _atom_codes else (default_reason or "证据缺失 (NOT_EVALUATED)"))
+        else:
+            reason = default_reason or _raw_dump or "证据缺失 (NOT_EVALUATED)"
         strategy = getattr(r, "fit_action_guide", "") or default_strategy
 
         return f"| **{category}** | {tok_str} | {score_pair} | {price_disp} | {cex_disp} | {fit_disp} | {reason} | {strategy} |"
@@ -192,7 +206,10 @@ def generate_report(
     for r in l1_alpha[:5]:
         reason = "真金持续死锁加仓，走势极其稳健"
         if getattr(r, "lifecycle_status", "") == "ULTRA_ACC":
-            reason = "CEX 净提现流出与链上真金吸筹强烈共振"
+            if getattr(r, "cex_flow_status", "") == "OUTFLOW_ACC":
+                reason = "CEX 储备净流出与链上真金吸筹共振"
+            else:
+                reason = "链上真金持续吸筹共振 (CEX未达净流出或未映射)"
         md_lines.append(_render_s1_row("🚀 L1-Alpha (稳健真金)", r, reason, "现货分批建仓 / 中长线持有"))
 
     # 2. 轧空博弈 (L1-Squeeze)
@@ -203,9 +220,11 @@ def generate_report(
     for r in overheating[:3]:
         md_lines.append(_render_s1_row("⚠️ 高位过热 (止盈)", r, "信号累积暴涨过热，动能边际衰减，触顶预警", "现货高位止盈 / 杜绝追高"))
 
-    # 4. 致命破位拦截 (如 CT, SQD, LYN)
+    # 4. 致命破位拦截（严格由真实原子原因渲染，严禁虚假充值兜底）
     for r in breakdown_blocked[:5]:
-        reason = r.dump_reasons if getattr(r, "dump_reasons", "") else "价格严重破位 / CEX大额充值套现一票否决"
+        _atoms = getattr(r, "gate_atoms", None) or []
+        _atom_codes = ",".join(a.get("code", "") for a in _atoms if a.get("code"))
+        reason = getattr(r, "dump_reasons", "") or (f"命中原子: {_atom_codes}" if _atom_codes else "证据缺失 (NOT_EVALUATED)")
         md_lines.append(_render_s1_row("🛑 致命破位 (拦截)", r, reason, "一票否决阻断 / 严禁抄底"))
 
     # 5. 严重看涨误判与集中出货
@@ -226,7 +245,7 @@ def generate_report(
         else:
             category = "⚠️ 动能衰竭破位"
             strategy = "暂停加仓 / 严格执行止损"
-            reason = r.dump_reasons or "仲裁分转负，多维度动能衰竭"
+            reason = r.dump_reasons or "仲裁分转负 (证据缺失: NOT_EVALUATED)"
 
         md_lines.append(_render_s1_row(category, r, reason, strategy))
 
@@ -388,13 +407,13 @@ def generate_report(
         "| **拟合校准分 (Δ)** | 结合真实二级市场价格动量、CEX资金流及回撤惩罚后的终态校准分 | 增量 Δ > +1.0 为共振冲刺；Δ < -1.0 为动能衰减惩罚 |",
         "| **引擎分歧 (σ)** | 5 套底层分析引擎综合评分之间的离散度标准差 | σ < 0.5 共识极高；σ > 1.5 存在模型分歧，提示多空博弈 |",
         "",
-        "### 5. 全网 CEX 资金流时序加速度与微观群体字典",
+        "### 5. DefiLlama CEX 储备快照口径与字典 (Proof-of-Reserves)",
         "| 字段 / 参数 | 物理定义与算法规则 | 阈值标准与决策含义 |",
         "| :--- | :--- | :--- |",
-        "| **CEX 24h 净流量** | 全网中心化交易所 24h 充提净流统计 (流入 - 流出) | 负值代表从 CEX 提币锁仓吸筹；正值代表充入 CEX 抛售 |",
-        "| **资金流加速度 (Δ%)** | 相较上一周期 24h 净流量的百分比变化率 (Flow_curr - Flow_prev)/|Flow_prev| | |Δ%| >= 20% 触发阶跃异动雷达预警 |",
-        "| **单笔充提均额 (Ticket Avg)** | CEX 充提总净流金额与交易笔数之比 (NetFlow / Tx_count) | 均额 > $50K 归为巨鲸/机构；均额 < $5K 归为散户群体 |",
-        "| **3d 流向一致性** | 连续 3 天 CEX 资金流向是否同向持续 (持续提现 / 持续充值) | 持续提现共振度极高；频繁反转判定为中性震荡 |",
+        "| **CEX 储备滑动变化 (18~30h)** | 来自 DefiLlama CEX Proof-of-Reserves 快照差分，明确区分币量流 (`QTY_DELTA_MIDPRICE`) 与旧估值差代理 (`VALUATION_DIFF_PROXY`) | 负值=储备净流出；正值=储备净流入；估值差代理受币价波动影响，不等同确定充值交易 |",
+        "| **储备流向加速度 (Δ%)** | 相较上一批次滑动储备变化的百分比变化率 (Flow_curr - Flow_prev)/|Flow_prev| | |Δ%| >= 20% 触发阶跃异动观测 |",
+        "| **交易笔数 / 微观群体** | DefiLlama PoR 为储备余额快照，不含链上单笔充提笔数 (`tx_count=0`) | 无真实交易笔数源时一律输出 `NOT_EVALUATED`，不推断巨鲸/散户均额 |",
+        "| **3d 储备方向一致性** | 连续多批次储备差分同向为负（净流出）的批次占比 | 仅作背景观测，不单独充当抛压实锤 |",
         "",
         "---",
     ])
@@ -470,7 +489,7 @@ def generate_report(
             "",
             "> **风控总则**: 融合截面绝对负分与 5 轮时序恶化加速度（跳水越快越危险）进行动静双轮驱动排序。汇集链上主力砸盘、72h 持仓断崖跳水及历史严重看涨误判标的。点击【代币】可查看详细持币图解。",
             "",
-            "| 风险分类 | 代币 | 仲裁分 | 5 轮得分演化轨迹 (Δ5) | 信号至今收益 | 72h 持仓变动 | 累计惩罚 | 核心风险归因 | 推荐处置策略 |",
+            "| 风险分类 | 代币 | 仲裁分 | 5 轮得分演化轨迹 (Δ5) | 旧累计收益(@基准日/账龄) | 72h 持仓变动 | 累计惩罚 | 命中原子条件 / 风险归因 | 推荐处置策略 |",
             "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
         ])
 
@@ -505,7 +524,7 @@ def generate_report(
                 cat = "🚨 动能断崖跳水"
                 strategy = "触发风控拦截 / 严禁做多抄底"
             elif i_whale >= 0.6:
-                cat = "🚨 巨鲸派发/转入CEX"
+                cat = "🚨 巨鲸派发/转入CEX" if getattr(r, "cex_flow_status", "") == "INFLOW_DUMP" else "🚨 链上信号转弱(opus出货)"
                 strategy = "触发风控拦截 / 严禁做多抄底"
             elif getattr(r, "cex_flow_status", "") == "INFLOW_DUMP" and r.meta_score >= 6.0:
                 cat = "🚨 诱多充值背离"
@@ -520,16 +539,28 @@ def generate_report(
                 cat = "⚠️ 动能衰竭破位"
                 strategy = "暂停加仓 / 严格执行止损"
 
-            ret_str = f"{r.price_now_ret:+.1f}%" if r.price_now_ret is not None else "—"
-            hold_str = f"{r.hold_delta_72h_pct:+.1f}%" if r.hold_delta_72h_pct is not None else "—"
+            if r.price_now_ret is not None:
+                _s5_rd = getattr(r, "price_ref_date", None)
+                _s5_age = getattr(r, "price_ref_age_days", None)
+                if _s5_rd and _s5_age is not None:
+                    ret_str = f"{r.price_now_ret:+.1f}% (@{_s5_rd}/{_s5_age}d)"
+                elif _s5_rd:
+                    ret_str = f"{r.price_now_ret:+.1f}% (@{_s5_rd})"
+                else:
+                    ret_str = f"{r.price_now_ret:+.1f}%"
+            else:
+                ret_str = "NOT_EVALUATED"
+            hold_str = f"{r.hold_delta_72h_pct:+.1f}%" if r.hold_delta_72h_pct is not None else "NOT_EVALUATED"
             penalty_str = f"-{r.dump_penalty:.1f}" if r.dump_penalty > 0 else "0.0"
             if r.dump_reasons:
                 reasons = r.dump_reasons
-            elif cat == "🚨 诱多充值背离":
-                flow_desc = getattr(r, "cex_flow_desc", "突发大额充值")
-                reasons = f"DEX强吸筹({r.meta_score:.2f}分)但CEX突发充值抛压({flow_desc})"
+            elif cat == "🚨 诱多充值背离" and getattr(r, "cex_flow_status", "") == "INFLOW_DUMP":
+                flow_desc = getattr(r, "cex_flow_desc", "CEX储备净流入")
+                reasons = f"DEX强吸筹({r.meta_score:.2f}分)但CEX充值抛压({flow_desc})"
             else:
-                reasons = f"历史偏离亏损 {ret_str}"
+                _s5_atoms = getattr(r, "gate_atoms", None) or []
+                _s5_codes = ",".join(a.get("code", "") for a in _s5_atoms if a.get("code"))
+                reasons = f"命中原子: {_s5_codes}" if _s5_codes else f"证据缺失 (NOT_EVALUATED), 旧累计 {ret_str}"
 
             tok_str = format_token_cell(r.token_symbol, r.chain)
             md_lines.append(
@@ -739,17 +770,21 @@ def generate_report(
                 ""
             ])
         elif top_alerts or micro_matrix:
+            _s9_basis = stats.get("flow_basis", "NOT_EVALUATED")
+            _s9_wmin = stats.get("window_min_h")
+            _s9_wmax = stats.get("window_max_h")
+            _s9_win_str = f" | 窗口: {_s9_wmin}~{_s9_wmax}h" if (_s9_wmin is not None and _s9_wmax is not None) else ""
             md_lines.extend([
                 "",
                 "---",
                 "",
-                "## 🌊 第九屏：全网 CEX 资金流时序加速度与筹码背离雷达 (CEX Flow Delta & Microstructure Radar)", 
-                f"> **数据源**: 官方 ChainAlert JSON-RPC 3日时序全量拟合 ({stats.get('prev_batch', '')} → {stats.get('latest_batch', '')}) | **覆盖率**: AI-SUM 标的 {stats.get('aisum_covered', 0)} 个 ({stats.get('coverage_pct', 0.0):.1f}%)",
-                "> **量化维度**: `流向加速度 (Δflow)` · `微观均额 (Ticket Size)` · `3d一致性 (Consistency)` · `DEX-CEX 时空背离`",
+                "## 🌊 第九屏：DefiLlama CEX 储备差分与背离观测雷达 (CEX PoR Reserve Delta Radar)",
+                f"> **数据源**: DefiLlama CEX Proof-of-Reserves ({stats.get('prev_batch', '')} → {stats.get('latest_batch', '')}) | 口径: `{_s9_basis}`{_s9_win_str} | **覆盖率**: AI-SUM 标的 {stats.get('aisum_covered', 0)} 个 ({stats.get('coverage_pct', 0.0):.1f}%)",
+                "> **量化维度**: `储备变化 (Δflow)` · `交易笔数 (PoR无笔数时标 NOT_EVALUATED)` · `3d 方向一致性` · `DEX-CEX 背景观测`",
                 "",
-                "### 🚦 看板 A：CEX 资金流阶跃异动与多空背离 Top 15 (加速度 Δ ≥ 20%+)",
+                "### 🚦 看板 A：CEX 储备滑动差分与阶跃异动 Top 15 (加速度 Δ ≥ 20%+)",
                 "",
-                "| 代币 | 24h 净流量 | 环比变化量 (Δ USD) | 变化幅度 (Δ%) | 交易笔数 (Tx) | 单笔均额 | 3d 一致性 | 微观群体形态 | 异动定性与风控预警 |",
+                "| 代币 | 滑动储备变化 | 环比变化量 (Δ USD) | 变化幅度 (Δ%) | 交易笔数 (Tx) | 单笔均额 | 3d 一致性 | 微观群体形态 | 异动定性与观测说明 |",
                 "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
             ])
             for r in top_alerts:
@@ -757,22 +792,29 @@ def generate_report(
                 net_str = f"${r['net_latest']:+,.0f}"
                 delta_str = f"${r['flow_delta']:+,.0f}"
                 pct_str = f"**{r['flow_delta_pct']:+.1f}%**"
-                tx_str = f"{r['tx_latest']} ({r['tx_delta_pct']:+.1f}%)"
-                ticket_str = f"${r['ticket_latest']:,.0f}"
-                cons_str = f"{r['consistency_pct']:.0f}% 提现"
-                crowd = r["crowd_type"]
+                _no_tx = (int(r.get("tx_latest") or 0) <= 0 and float(r.get("ticket_latest") or 0.0) <= 0.0) or r.get("tx_delta_pct") is None
+                if _no_tx:
+                    tx_str = "NOT_EVALUATED"
+                    ticket_str = "NOT_EVALUATED"
+                    crowd = "NOT_EVALUATED (PoR无笔数)"
+                else:
+                    tx_str = f"{r['tx_latest']} ({r['tx_delta_pct']:+.1f}%)"
+                    ticket_str = f"${r['ticket_latest']:,.0f}"
+                    crowd = r["crowd_type"]
+                cons_str = f"{r['consistency_pct']:.0f}% 流出"
                 warn = r["warning_msg"]
                 md_lines.append(f"| {sym_str} | {net_str} | {delta_str} | {pct_str} | {tx_str} | {ticket_str} | {cons_str} | {crowd} | {warn} |")
 
-            md_lines.extend([
-                "",
-                "### 👥 看板 B：筹码微观结构与散户/巨鲸背离矩阵 (Microstructure Matrix)",
-                "",
-                "| 行为分类 | 代表标的 | 交易笔数 | 单笔均额 | 物理行为图景 | 推荐应对策略 |",
-                "| :--- | :--- | :---: | :---: | :--- | :--- |",
-            ])
-            for m in micro_matrix:
-                md_lines.append(f"| **{m['category']}** | {m['tokens']} | {m['tx_range']} | **{m['ticket_range']}** | {m['desc']} | {m['strategy']} |")
+            if micro_matrix:
+                md_lines.extend([
+                    "",
+                    "### 👥 看板 B：筹码微观结构与散户/巨鲸背离矩阵 (Microstructure Matrix)",
+                    "",
+                    "| 行为分类 | 代表标的 | 交易笔数 | 单笔均额 | 物理行为图景 | 推荐应对策略 |",
+                    "| :--- | :--- | :---: | :---: | :--- | :--- |",
+                ])
+                for m in micro_matrix:
+                    md_lines.append(f"| **{m['category']}** | {m['tokens']} | {m['tx_range']} | **{m['ticket_range']}** | {m['desc']} | {m['strategy']} |")
     except Exception as e:
         logger.error(f"第九屏构建失败: {e}", exc_info=True)
 

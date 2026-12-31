@@ -21,3 +21,10 @@
 - `meta-verdict/history_report.py`: 修复 `gecko_fallback_map` 死变量与 `volume_24h→vol_24h` / `reserve_usd→reserve` 字段名及物理键适配，上游缺行情显式留 `NULL` + `liq_status='MISSING_MARKET_DATA'`（不填假 `0`，不改旧唯一键）。
 - `meta-verdict/collector.py`: 旁路新增 `shadow_cost_*` 观测字段（持仓加权均价估计与覆盖率门禁），保持 `cb_verdict`/`cb_score`/`meta_score`/`chain_flow_score` 100% 零变动。
 - `signal_validation/monitor_feedback_loop.py`: 新增显式 `(chain, token_address)` 只读 `whaleradar.db:realtime_signal_overlay` 读取器、原子写穿 `holder_structure_daily`/`holder_structure_latest` 表，以及独立库 `data/execution-feedback.db:execution_feedback`（硬拆 `pm=0` vs `pm=1`、跨批可见防自回流、零触碰 `signal-validation.db:signal_decision_result`）。
+
+## 5. 2026-12-31 `P0-1~P0-4 + P1-1读取侧 + P1-2` 契约加固（沙盒待审核合并）
+- **同刻无穿越行情与影子门禁 (`meta-verdict/asof_price_metrics.py`, `collector.py`, `run.py`)**: 物理键 `(chain, token_address)` + `scan_time <= as_of_time` 计算 `ret_24h_asof`/`rolling_7d_ret_strict`/`drawdown_30d_pct` 与纯影子 `evaluate_drawdown_gate_v2`；`meta_snapshots` 幂等增 10 列，严格冻结既有 8 列零漂移；`collector.py` 切内核级只读连接。
+- **原子归因与全报告诚实化 (`arbitrator.py`, `price_fit_radar.py`, `report_generator.py`, `cex_divergence_analyzer.py`)**: 维度 E/Gate 0.5 拆原子 `gate_atoms`，未命中 `CEX_INFLOW_DUMP` 禁现虚假充值措辞；`load_cex_flow_data` 强制 `mode=ro` + `query_only=ON` 并动态兼容 `qty_net_flow_usd`/`flow_basis`；第 1/2/4/5/9 屏去僵尸 `ChainAlert` 标题与互斥死代码，PoR 无笔数显式 `NOT_EVALUATED`。
+- **物理键防串币与只读拆分 (`defillama_resonator.py`, `history_report.py`, `gecko_price_resolver.py`)**: `defillama_resonator` 拆 `_open_src_ro`/`_open_sum_rw`、按物理键更新且去 `stage` emoji；`find_first_signal` 与 `resolve_archived_entry_from_history` 消除裸 `token_symbol` 串币。
+- **既有持仓结构表接电 (`history_report.py`, `signal_validation/run_holder_structure_sync.py`, `run_pipeline.py`)**: `token_history` 增 `acc_count_full`/`acc_hold_pct_full`/`reclassified_acc_cnt`；`OPTIONAL_STEPS` 挂 `holder-structure-sync`（三层 CEX 分类，默认写入独立 `data/holder-structure.db`）。
+- **CI 收口 (`tests/test_contract_invariants.py`, `tests/test_cex_flow_meta_convergence.py`, `.github/workflows/ci-gate.yml`)**: 新增 7 条通用契约不变量与离线 CEX 夹具测试并纳入 CI。

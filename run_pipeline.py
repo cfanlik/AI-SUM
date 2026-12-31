@@ -24,7 +24,7 @@ import sqlite3
 import argparse
 
 # 容错步骤集合：即使外部网络偶发抖动失败，也不阻塞主报告流水线
-OPTIONAL_STEPS = {"futures-collect", "alpha-oi-scan"}
+OPTIONAL_STEPS = {"futures-collect", "alpha-oi-scan", "holder-structure-sync"}
 
 _BINANCE_FUTURES_SCRIPT = os.environ.get("BINANCE_FUTURES_SCRIPT", "/opt/select-coin/futures/binance_futures.py")
 
@@ -40,6 +40,7 @@ STEPS = [
     ("materialize-surge", [sys.executable, "meta-verdict/materialize_surge.py"]),
     ("anomaly-surge-report", [sys.executable, "meta-verdict/anomaly_surge_report.py"]),
     ("alpha-oi-scan", [sys.executable, "alpha_oi_scan/alpha_filter.py"]),
+    ("holder-structure-sync", [sys.executable, "signal_validation/run_holder_structure_sync.py"]),
 ]
 
 LOCK_FILE = "/tmp/ai_sum_pipeline.lock"

@@ -173,19 +173,36 @@ def resolve_archived_entry_from_history(
     sym: str,
     gecko_min_time: str | None,
     anchor_price: float | None = None,
+    chain: str = "",
 ) -> dict | None:
-    """从 token_history 找回 gecko 窗口截断前持久化过的未漂移历史入场价与 7d/14d/MDD。"""
+    """从 token_history 按物理地址找回 gecko 窗口截断前未漂移的历史入场价（严禁 OR token_symbol=? 串币）。"""
     min_date = gecko_min_time[:10] if gecko_min_time else "9999-12-31"
+    if not addr:
+        return None
     try:
-        rows = sumdb.execute(
-            """SELECT computed_date, entry_price, price_7d_ret, price_14d_ret, mdd
-               FROM token_history
-               WHERE (LOWER(token_address)=LOWER(?) OR token_symbol=?)
-                 AND entry_price > 0
-                 AND computed_date < ?
-               ORDER BY computed_date ASC""",
-            (addr, sym, min_date),
-        ).fetchall()
+        th_cols = {r[1] for r in sumdb.execute("PRAGMA table_info(token_history)").fetchall()}
+        ch_norm = str(chain or "").strip().lower()
+        if "chain" in th_cols and ch_norm:
+            rows = sumdb.execute(
+                """SELECT computed_date, entry_price, price_7d_ret, price_14d_ret, mdd
+                   FROM token_history
+                   WHERE LOWER(token_address)=LOWER(?)
+                     AND (LOWER(chain)=? OR chain='' OR chain IS NULL)
+                     AND entry_price > 0
+                     AND computed_date < ?
+                   ORDER BY (COALESCE(chain, '') != '') DESC, computed_date ASC""",
+                (addr, ch_norm, min_date),
+            ).fetchall()
+        else:
+            rows = sumdb.execute(
+                """SELECT computed_date, entry_price, price_7d_ret, price_14d_ret, mdd
+                   FROM token_history
+                   WHERE LOWER(token_address)=LOWER(?)
+                     AND entry_price > 0
+                     AND computed_date < ?
+                   ORDER BY computed_date ASC""",
+                (addr, min_date),
+            ).fetchall()
     except Exception:
         return None
 
@@ -239,6 +256,7 @@ def resolve_signal_backtest_prices(
     *,
     gecko_min_time: str | None = None,
     now_dt: datetime | None = None,
+    chain: str = "",
 ) -> dict:
     """统一解析信号入场价及 1d/3d/7d/14d/至今/滚动7d/MDD，严格区分精确窗口与历史固化样本并免疫多池脏点。"""
     now_ref = now_dt or datetime.now()
@@ -256,7 +274,7 @@ def resolve_signal_backtest_prices(
 
     if entry is None:
         archived = resolve_archived_entry_from_history(
-            sumdb, addr, sym, gecko_min_time, anchor_price=pnow
+            sumdb, addr, sym, gecko_min_time, anchor_price=pnow, chain=chain
         )
         if archived and archived["entry"] > 0:
             entry = archived["entry"]

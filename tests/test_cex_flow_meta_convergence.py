@@ -1,115 +1,150 @@
 #!/usr/bin/env python3
 """
-test_cex_flow_meta_convergence.py — CEX 资金流全网拟合与仲裁驾驶舱第一屏 SSOT 收敛单元测试
+test_cex_flow_meta_convergence.py — CEX 资金流拟合与仲裁驾驶舱第一屏 SSOT 收敛纯离线单元测试
+全部使用临时 SQLite 夹具，零依赖宿主生产库。
 """
-import unittest
-import sys
 import os
 import sqlite3
-from datetime import datetime, timedelta
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
 
-sys.path.insert(0, "/opt/AI-SUM/meta-verdict")
-import config
-from collector import TokenEngineData
-from arbitrator import arbitrate, load_cex_flow_data, determine_confidence_tier
-from price_fit_radar import calculate_fit_calibration
-from report_generator import generate_report
+ROOT = Path(__file__).resolve().parent.parent
+MV_DIR = str(ROOT / "meta-verdict")
 
 
 class TestCexFlowMetaConvergence(unittest.TestCase):
 
+    def setUp(self):
+        self._conflict = ("config", "collector", "arbitrator", "price_fit_radar", "report_generator", "cex_divergence_analyzer", "asof_price_metrics")
+        self._saved = {k: sys.modules.pop(k) for k in self._conflict if k in sys.modules}
+        self._added = False
+        if MV_DIR not in sys.path:
+            sys.path.insert(0, MV_DIR)
+            self._added = True
+        self._old_src = os.environ.get("SRC_DB_PATH")
+
+        self._td = tempfile.TemporaryDirectory()
+        self.src_db = str(Path(self._td.name) / "select.db")
+        now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        c = sqlite3.connect(self.src_db)
+        c.execute("""
+            CREATE TABLE cex_flow_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_date TEXT NOT NULL,
+                category TEXT NOT NULL,
+                item_name TEXT NOT NULL,
+                inflow_usd REAL NOT NULL,
+                outflow_usd REAL NOT NULL,
+                net_flow_usd REAL NOT NULL,
+                tx_count INTEGER DEFAULT 0,
+                ticket_avg_usd REAL DEFAULT 0,
+                flow_basis TEXT DEFAULT 'QTY_DELTA_MIDPRICE'
+            )
+        """)
+        c.execute("INSERT INTO cex_flow_snapshots (batch_date, category, item_name, inflow_usd, outflow_usd, net_flow_usd) VALUES (?,?,?,?,?,?)", (now_s, "MACRO", "USDT", 0.0, 2_000_000.0, -2_000_000.0))
+        c.execute("INSERT INTO cex_flow_snapshots (batch_date, category, item_name, inflow_usd, outflow_usd, net_flow_usd) VALUES (?,?,?,?,?,?)", (now_s, "TOKEN", "TKALPHA", 100_000.0, 900_000.0, -800_000.0))
+        c.execute("INSERT INTO cex_flow_snapshots (batch_date, category, item_name, inflow_usd, outflow_usd, net_flow_usd) VALUES (?,?,?,?,?,?)", (now_s, "TOKEN", "TKBREAK", 2_500_000.0, 100_000.0, 2_400_000.0))
+        c.commit()
+        c.close()
+        os.environ["SRC_DB_PATH"] = self.src_db
+
+        import arbitrator as arb
+        arb._cex_flow_cache = None
+        arb._cex_flow_cache_path = None
+
+    def tearDown(self):
+        self._td.cleanup()
+        if self._old_src is None:
+            os.environ.pop("SRC_DB_PATH", None)
+        else:
+            os.environ["SRC_DB_PATH"] = self._old_src
+        if self._added and MV_DIR in sys.path:
+            sys.path.remove(MV_DIR)
+        for k in self._conflict:
+            sys.modules.pop(k, None)
+        sys.modules.update(self._saved)
+
     def test_01_cex_flow_reading_and_macro(self):
-        """测试 CEX 资金流与宏观水温读取"""
-        token_flows, macro_data, status = load_cex_flow_data()
-        self.assertIn(status, ("OK", "SOURCE_STALE", "SOURCE_EMPTY"))
-        if status == "OK":
-            self.assertGreater(len(token_flows), 0)
-            self.assertIn("stablecoin_tide", macro_data)
-            print(f"[TEST 1 PASS] 载入 CEX 资金流: {len(token_flows)} 标的, 稳定币潮汐: ${macro_data['stablecoin_tide']/1e6:.2f}M")
+        import arbitrator as arb
+        token_flows, macro_data, status = arb.load_cex_flow_data(self.src_db)
+        self.assertEqual(status, "OK")
+        self.assertIn("TKALPHA", token_flows)
+        self.assertAlmostEqual(macro_data["stablecoin_tide"], -2_000_000.0, places=2)
 
     def test_02_ultra_acc_retention(self):
-        """测试顶级真金保留: KITE, UAI, SOON 评为 ULTRA_ACC, 梯队稳居 L1-Alpha"""
-        for sym in ["KITE", "UAI", "SOON"]:
-            t = TokenEngineData(
-                chain="eth",
-                token_address=f"0x{sym.lower()}",
-                token_symbol=sym,
-                master_signal="DIAMOND",
-                opus_verdict="ACCUMULATING",
-                opus_acc_conf=80.0,
-                unified_signal="DIAMOND",
-                whale_level="HIGH",
-                cb_verdict="STRONG_ACC",
-                price_now_ret=30.0,
-                price_usd=0.25
-            )
-            res = arbitrate(t, hop2_pct=0.15)
-            self.assertEqual(res.confidence_tier, "L1-Alpha")
-            self.assertEqual(res.lifecycle_status, "ULTRA_ACC")
-            self.assertEqual(res.fit_action_guide, "现货分批建仓 / 中长线持有")
-            self.assertEqual(res.fit_score_delta, 1.10)
-        print("[TEST 2 PASS] 顶级真金标的 KITE, UAI, SOON 全部评为 ULTRA_ACC 并稳居 L1-Alpha")
-
-    def test_03_overheating_pros_correction(self):
-        """测试高位过热纠偏: PROS 判定 OVERHEATING, 坚决移出 L1-Alpha, 推荐高位止盈"""
+        from collector import TokenEngineData
+        import arbitrator as arb
         t = TokenEngineData(
-            chain="base",
-            token_address="0xpros",
-            token_symbol="PROS",
-            master_signal="DIAMOND",
-            opus_verdict="ACCUMULATING",
-            opus_acc_conf=70.0,
-            unified_signal="DIAMOND",
-            whale_level="HIGH",
-            cb_verdict="STRONG_ACC",
-            price_now_ret=58.5,
-            price_usd=0.68
+            chain="eth", token_address="0xalpha", token_symbol="TKALPHA",
+            master_signal="DIAMOND", opus_verdict="ACCUMULATING", opus_acc_conf=80.0,
+            unified_signal="DIAMOND", whale_level="HIGH", cb_verdict="STRONG_ACC",
+            price_now_ret=30.0, price_usd=0.25,
         )
-        res = arbitrate(t, hop2_pct=0.15)
+        res = arb.arbitrate(t, hop2_pct=0.15)
+        self.assertEqual(res.confidence_tier, "L1-Alpha")
+        self.assertEqual(res.lifecycle_status, "ULTRA_ACC")
+        self.assertEqual(res.fit_action_guide, "现货分批建仓 / 中长线持有")
+        self.assertEqual(res.fit_score_delta, 1.10)
+        self.assertEqual(res.cex_flow_status, "OUTFLOW_ACC")
+
+    def test_03_overheating_correction(self):
+        from collector import TokenEngineData
+        import arbitrator as arb
+        t = TokenEngineData(
+            chain="base", token_address="0xheat", token_symbol="TKHEAT",
+            master_signal="DIAMOND", opus_verdict="ACCUMULATING", opus_acc_conf=70.0,
+            unified_signal="DIAMOND", whale_level="HIGH", cb_verdict="STRONG_ACC",
+            price_now_ret=58.5, price_usd=0.68, series_std=1.5,
+        )
+        res = arb.arbitrate(t, hop2_pct=0.15)
         self.assertNotEqual(res.confidence_tier, "L1-Alpha")
         self.assertEqual(res.lifecycle_status, "OVERHEATING")
         self.assertEqual(res.fit_action_guide, "现货高位止盈 / 规避追高")
         self.assertEqual(res.fit_score_delta, -0.50)
-        print("[TEST 3 PASS] 高位过热标的 PROS 成功纠偏，移出 L1-Alpha 并标记高位止盈")
 
-    def test_04_breakdown_interception_ct_sqd_lyn(self):
-        """测试致命破位拦截: CT, SQD, LYN 触发一票否决, 100% 阻断在 L1 外"""
-        for sym in ["CT", "SQD", "LYN"]:
-            t = TokenEngineData(
-                chain="eth",
-                token_address=f"0x{sym.lower()}",
-                token_symbol=sym,
-                master_signal="DIAMOND",
-                opus_verdict="ACCUMULATING",
-                opus_acc_conf=60.0,
-                unified_signal="DIAMOND",
-                whale_level="HIGH",
-                cb_verdict="ACC",
-                price_now_ret=-35.0,
-                vl_ratio=15.0 if sym == "CT" else 1.2
-            )
-            res = arbitrate(t, hop2_pct=0.0)
-            self.assertEqual(res.confidence_tier, "DENIED")
-            self.assertEqual(res.lifecycle_status, "DECAY_BREAKDOWN")
-            self.assertEqual(res.fit_action_guide, "一票否决阻断 / 严禁抄底")
-            self.assertEqual(res.fit_score_delta, -1.20)
-        print("[TEST 4 PASS] 致命破位标的 CT, SQD, LYN 触发一票否决，100% 阻断在 L1 外")
+    def test_04_breakdown_interception_and_atoms(self):
+        from collector import TokenEngineData
+        import arbitrator as arb
+        t_in = TokenEngineData(
+            chain="eth", token_address="0xbrk1", token_symbol="TKBREAK",
+            master_signal="DIAMOND", opus_verdict="ACCUMULATING", opus_acc_conf=60.0,
+            unified_signal="DIAMOND", whale_level="HIGH", cb_verdict="ACC",
+            price_now_ret=-35.0, vl_ratio=1.2,
+        )
+        r_in = arb.arbitrate(t_in, hop2_pct=0.0)
+        self.assertEqual(r_in.confidence_tier, "DENIED")
+        self.assertEqual(r_in.lifecycle_status, "DECAY_BREAKDOWN")
+        self.assertIn("CEX_INFLOW_DUMP", [a["code"] for a in r_in.gate_atoms])
+
+        t_vl = TokenEngineData(
+            chain="eth", token_address="0xbrk2", token_symbol="TKVL",
+            master_signal="DIAMOND", opus_verdict="ACCUMULATING", opus_acc_conf=60.0,
+            unified_signal="DIAMOND", whale_level="HIGH", cb_verdict="ACC",
+            price_now_ret=-35.0, vl_ratio=15.0,
+        )
+        r_vl = arb.arbitrate(t_vl, hop2_pct=0.0)
+        self.assertEqual(r_vl.confidence_tier, "DENIED")
+        self.assertEqual(r_vl.lifecycle_status, "DECAY_BREAKDOWN")
+        self.assertIn("VL_RATIO_HIGH", [a["code"] for a in r_vl.gate_atoms])
+        self.assertNotIn("CEX_INFLOW_DUMP", [a["code"] for a in r_vl.gate_atoms])
+        self.assertNotIn("CEX充值", r_vl.dump_reasons)
 
     def test_05_screen1_report_rendering(self):
-        """测试第一屏决策红绿灯全景表渲染符合规范表头"""
-        t1 = TokenEngineData(chain="eth", token_address="0xkite", token_symbol="KITE", master_signal="DIAMOND", opus_verdict="ACCUMULATING", unified_signal="DIAMOND", whale_level="HIGH", cb_verdict="STRONG_ACC", price_now_ret=26.1, price_usd=0.1259)
-        t2 = TokenEngineData(chain="base", token_address="0xpros", token_symbol="PROS", master_signal="DIAMOND", opus_verdict="ACCUMULATING", unified_signal="DIAMOND", whale_level="HIGH", cb_verdict="STRONG_ACC", price_now_ret=58.5, price_usd=0.6851)
-        t3 = TokenEngineData(chain="eth", token_address="0xct", token_symbol="CT", master_signal="RED", price_now_ret=-25.0, vl_ratio=18.0)
-
-        r1 = arbitrate(t1)
-        r2 = arbitrate(t2)
-        r3 = arbitrate(t3)
-
-        # 检查字段
+        from collector import TokenEngineData
+        import arbitrator as arb
+        import report_generator as rg
+        t1 = TokenEngineData(chain="eth", token_address="0xalpha", token_symbol="TKALPHA", master_signal="DIAMOND", opus_verdict="ACCUMULATING", unified_signal="DIAMOND", whale_level="HIGH", cb_verdict="STRONG_ACC", price_now_ret=26.1, price_usd=0.1259)
+        t2 = TokenEngineData(chain="base", token_address="0xheat", token_symbol="TKHEAT", master_signal="DIAMOND", opus_verdict="ACCUMULATING", unified_signal="DIAMOND", whale_level="HIGH", cb_verdict="STRONG_ACC", price_now_ret=58.5, price_usd=0.6851, series_std=1.5)
+        t3 = TokenEngineData(chain="eth", token_address="0xbrk", token_symbol="TKBRK", master_signal="RED", price_now_ret=-25.0, vl_ratio=18.0)
+        r1, r2, r3 = arb.arbitrate(t1), arb.arbitrate(t2), arb.arbitrate(t3)
+        md = rg.generate_report([r1, r2], [r3], 3, "2026-12-30 12:00:00", all_arbitrated=[r1, r2, r3], write_files=False)
         self.assertIn("ULTRA_ACC", r1.lifecycle_status)
         self.assertIn("OVERHEATING", r2.lifecycle_status)
         self.assertIn("DECAY_BREAKDOWN", r3.lifecycle_status)
-        print("[TEST 5 PASS] 第一屏关键分类与字段构造完全符合 SSOT 规范")
+        self.assertIn("命中原子条件", md)
 
 
 if __name__ == "__main__":

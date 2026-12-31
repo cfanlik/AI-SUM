@@ -114,7 +114,13 @@ def main():
         logger.warning(f"预读历史时序 std 失败(回退0.0): {_he}")
 
     # ── Step 2: 全量仲裁（出厂即获 hop2、smooth、resilience 与 consec_acc）──
-    all_arbitrated = [arbitrate(d, hop2_pct=hop2_map.get((d.chain.lower(), d.token_address.lower()), hop2_map.get(d.token_address.lower(), 0.0)), conn=conn, scan_time=scan_time) for d in all_data]
+    _sym_keys: dict[str, set[tuple[str, str]]] = {}
+    for _d in all_data:
+        _su = (_d.token_symbol or "").upper()
+        if _su and _su != "?":
+            _sym_keys.setdefault(_su, set()).add(((_d.chain or "").lower(), (_d.token_address or "").lower()))
+    dup_symbols = {_su for _su, _ks in _sym_keys.items() if len(_ks) > 1}
+    all_arbitrated = [arbitrate(d, hop2_pct=hop2_map.get((d.chain.lower(), d.token_address.lower()), hop2_map.get(d.token_address.lower(), 0.0)), conn=conn, scan_time=scan_time, dup_symbols=dup_symbols) for d in all_data]
 
     # ── Step 3: 内存态趋势分析 + 第八屏真实价格校准（含 Gate 0.5 -15% 一票否决同步覆写）──
     trend = analyze_trend(conn, all_arbitrated, scan_time)
@@ -213,6 +219,16 @@ def main():
             "hold_delta_72h_cst_pct": getattr(r, "hold_delta_72h_cst_pct", None),
             "hold_delta_72h_clean_pct": getattr(r, "hold_delta_72h_clean_pct", None),
             "cohort_inter_cnt": getattr(r, "cohort_inter_cnt", 0),
+            "gate_atoms_json": getattr(r, "gate_atoms_json", "[]"),
+            "price_as_of_ts": getattr(r, "price_as_of_ts", None),
+            "ret_24h_asof": getattr(r, "ret_24h_asof", None),
+            "rolling_7d_ret_strict": getattr(r, "rolling_7d_ret_strict", None),
+            "drawdown_30d_pct": getattr(r, "drawdown_30d_pct", None),
+            "shadow_gate_status": getattr(r, "shadow_gate_status", "NOT_EVALUATED"),
+            "shadow_verdict_v2": getattr(r, "shadow_verdict_v2", "NOT_EVALUATED"),
+            "cex_qty_net_flow_usd": getattr(r, "cex_qty_net_flow_usd", None),
+            "cex_val_drift_usd": getattr(r, "cex_val_drift_usd", None),
+            "cex_flow_basis": getattr(r, "cex_flow_basis", "NOT_EVALUATED"),
         })
 
     # ── 矛盾检测 ──

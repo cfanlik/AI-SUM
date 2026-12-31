@@ -15,12 +15,26 @@ SUM_DB_PATH = os.environ.get("SUM_DB_PATH", os.path.join(PROJECT_ROOT, "select-s
 # 关联 select-coin 数据库
 SRC_DB_PATH = os.environ.get("SRC_DB_PATH", os.path.join(os.path.dirname(PROJECT_ROOT), "select-coin", "data", "select.db"))
 
-def get_connection(db_path) -> sqlite3.Connection:
+def _open_src_ro(db_path) -> sqlite3.Connection:
+    """只读打开上游源库（严禁设置 journal_mode=WAL）。"""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=60.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    conn.execute("PRAGMA busy_timeout = 60000;")
+    return conn
+
+
+def _open_sum_rw(db_path) -> sqlite3.Connection:
+    """读写打开 AI-SUM 自有主库。"""
     conn = sqlite3.connect(db_path, timeout=60.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout = 60000;")
     return conn
+
+
+def get_connection(db_path) -> sqlite3.Connection:
+    return _open_sum_rw(db_path)
 
 def calculate_defillama_bias(metrics: dict, gecko_data: dict) -> tuple[float, list[str]]:
     """计算 DefiLlama 外挂修正分 ΔS"""
@@ -67,8 +81,8 @@ def run_resonator(scan_time: str = None):
         logger.warning(f"Database file missing. SumDB: {SUM_DB_PATH} | SrcDB: {SRC_DB_PATH}")
         return
         
-    conn_sum = get_connection(SUM_DB_PATH)
-    conn_src = get_connection(SRC_DB_PATH)
+    conn_sum = _open_sum_rw(SUM_DB_PATH)
+    conn_src = _open_src_ro(SRC_DB_PATH)
     
     # 确定要扫描的 scan_time（默认最新一轮）
     if not scan_time:
@@ -145,25 +159,27 @@ def run_resonator(scan_time: str = None):
             original_stage = "NEUTRAL"
         # ────────────────────
         
-        # 查找代币地址
-        addr_row = conn_src.execute(
-            "SELECT token_address, chain FROM token_names WHERE symbol = ? LIMIT 1", [symbol]
-        ).fetchone()
-        
-        if not addr_row:
-            continue
-            
-        token_address = addr_row["token_address"]
-        chain = addr_row["chain"]
+        # 优先使用 meta_snapshots 自带物理键 (chain, token_address)，防跨链同名串币
+        token_address = (meta["token_address"] or "").strip() if "token_address" in meta.keys() else ""
+        chain = (meta["chain"] or "").strip() if "chain" in meta.keys() else ""
+        if not token_address or not chain:
+            addr_row = conn_src.execute(
+                "SELECT token_address, chain FROM token_names WHERE symbol = ? LIMIT 1", [symbol]
+            ).fetchone()
+            if not addr_row:
+                continue
+            token_address = addr_row["token_address"]
+            chain = addr_row["chain"]
+        token_addr_low = token_address.lower()
         
         # 2. 读取 DefiLlama 最新指标 (空表或缺失表健壮降级为 None)
         if has_defillama_rows:
             try:
                 metrics_row = conn_src.execute(
                     """SELECT * FROM defillama_metrics 
-                       WHERE chain = ? AND contract_address = ? 
+                       WHERE chain = ? AND LOWER(contract_address) = ? 
                        ORDER BY scan_time DESC LIMIT 1""",
-                    [chain, token_address.lower()]
+                    [chain, token_addr_low]
                 ).fetchone()
             except sqlite3.Error:
                 metrics_row = None
@@ -173,22 +189,22 @@ def run_resonator(scan_time: str = None):
         # 3. 读取 Gecko 最新指标
         gecko_row = conn_src.execute(
             """SELECT * FROM gecko_market_data 
-               WHERE chain = ? AND token_address = ? 
+               WHERE chain = ? AND LOWER(token_address) = ? 
                ORDER BY scan_time DESC LIMIT 1""",
-            [chain, token_address.lower()]
+            [chain, token_addr_low]
         ).fetchone()
         
         if not metrics_row or not gecko_row:
-            # 还原为纯净原始分以防脏数据
+            # 按物理键还原纯净枚举与原始分（防跨链同名覆盖）
             conn_sum.execute(
                 """UPDATE meta_snapshots 
                    SET meta_score = ?, meta_verdict = ?, stage = ?
-                   WHERE token_symbol = ? AND scan_time = ?""",
-                (original_score, original_verdict, original_stage, symbol, scan_time)
+                   WHERE chain = ? AND LOWER(token_address) = LOWER(?) AND scan_time = ?""",
+                (original_score, original_verdict, original_stage, chain, token_address, scan_time)
             )
             continue
             
-        # 4. 计算外挂偏差修正分
+        # 4. 计算外挂偏差修正分（严禁向 stage 枚举列拼接展示 emoji）
         delta_s, badges = calculate_defillama_bias(dict(metrics_row), dict(gecko_row))
         
         new_score = original_score + delta_s
@@ -197,20 +213,17 @@ def run_resonator(scan_time: str = None):
             new_verdict = "ACC"
             
         stage = original_stage
-        if badges:
-            badge_str = "/".join(badges)
-            stage = f"{stage}({badge_str})"
             
-        # 5. 更新数据库元快照（点对点原子写入）
+        # 5. 更新数据库元快照（严格按物理键点对点写入，保持 stage 纯净枚举）
         conn_sum.execute(
             """UPDATE meta_snapshots 
                SET meta_score = ?, meta_verdict = ?, stage = ?
-               WHERE token_symbol = ? AND scan_time = ?""",
-            (new_score, new_verdict, stage, symbol, scan_time)
+               WHERE chain = ? AND LOWER(token_address) = LOWER(?) AND scan_time = ?""",
+            (new_score, new_verdict, stage, chain, token_address, scan_time)
         )
         if delta_s > 0:
             updated_cnt += 1
-            logger.info(f"[Resonance Updated] {symbol} | Meta Score: {original_score} -> {new_score} | Badges: {badges}")
+            logger.info(f"[Resonance Updated] {symbol} ({chain}:{token_addr_low[:10]}) | Meta Score: {original_score} -> {new_score} | Badges: {badges}")
             
     conn_sum.commit()
     conn_sum.close()
