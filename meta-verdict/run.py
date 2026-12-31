@@ -151,6 +151,8 @@ def main():
             else:
                 r.lifecycle_status = calib.lifecycle_status
                 r.fit_action_guide = calib.action_guide
+                if calib.lifecycle_status == "OVERHEATING" and r.confidence_tier in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
+                    r.confidence_tier = "L2-Bet"
             r._calib_result = calib
 
         screen8_data = price_fit_radar.build_screen8_radar_data(all_arbitrated, conn=conn)

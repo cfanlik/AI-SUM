@@ -27,16 +27,15 @@ def _with_mv_modules():
         "asof_price_metrics",
     )
     saved = {k: sys.modules.pop(k) for k in conflict if k in sys.modules}
-    added = False
-    if MV_DIR not in sys.path:
-        sys.path.insert(0, MV_DIR)
-        added = True
-    return saved, added, conflict
-
-
-def _restore_mv_modules(saved, added, conflict):
-    if added and MV_DIR in sys.path:
+    old_path = list(sys.path)
+    while MV_DIR in sys.path:
         sys.path.remove(MV_DIR)
+    sys.path.insert(0, MV_DIR)
+    return saved, old_path, conflict
+
+
+def _restore_mv_modules(saved, old_path, conflict):
+    sys.path[:] = old_path
     for k in conflict:
         sys.modules.pop(k, None)
     sys.modules.update(saved)
@@ -203,11 +202,15 @@ class TestContractInvariants(unittest.TestCase):
             self.assertAlmostEqual(row_bsc[0], 4.0, places=2)
 
     def test_inv4_atomic_attribution_no_false_cex_deposit_accusation(self):
-        """INV-4: 未命中 CEX_INFLOW_DUMP 时，dump_reasons 及第一/五屏严禁含 CEX充值/充值抛压/充值套现。"""
+        """INV-4: V1 回退模式下未命中 CEX_INFLOW_DUMP 时，dump_reasons 及第一/五屏严禁含 CEX充值/充值抛压/充值套现。"""
+        import config
         from collector import TokenEngineData
         import arbitrator as arb
         import price_fit_radar as pfr
         import report_generator as rg
+        _old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
+        config.DRAWDOWN_GATE_V2_ENABLED = False
+        self.addCleanup(setattr, config, "DRAWDOWN_GATE_V2_ENABLED", _old_v2)
 
         with tempfile.TemporaryDirectory() as td:
             empty_src = str(Path(td) / "empty_src.db")
@@ -429,6 +432,225 @@ class TestContractInvariants(unittest.TestCase):
             sc.close()
             sumc.close()
 
+
+    def test_inv8_p2_gate_v2_active_and_single_penalty(self):
+        """INV-8: P2 V2 正式门禁下释放远古深跌平稳、拦截远古大涨急跌且无双重扣分、剥离 CEX 估值漂移假充值。"""
+        import config
+        from collector import TokenEngineData
+        import arbitrator as arb
+        import price_fit_radar as pfr
+
+        old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
+        old_stake = config.LOW_ACC_STAKE_GATE_ENABLED
+        config.DRAWDOWN_GATE_V2_ENABLED = True
+        config.LOW_ACC_STAKE_GATE_ENABLED = True
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cex_db = str(Path(td) / "cex_drift.db")
+                cc = sqlite3.connect(cex_db)
+                now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                cc.execute("CREATE TABLE cex_flow_snapshots (id INTEGER PRIMARY KEY, batch_date TEXT, category TEXT, item_name TEXT, inflow_usd REAL, outflow_usd REAL, net_flow_usd REAL, tx_count INTEGER, ticket_avg_usd REAL, qty_net_flow_usd REAL, valuation_drift_usd REAL, flow_basis TEXT)")
+                # 估值差 +$2.0M（涨价漂移），但原生币量流 -$0.3M（实际净流出）
+                cc.execute("INSERT INTO cex_flow_snapshots (batch_date, category, item_name, inflow_usd, outflow_usd, net_flow_usd, tx_count, ticket_avg_usd, qty_net_flow_usd, valuation_drift_usd, flow_basis) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (now_s, "TOKEN", "SYMDRIFT", 2_000_000.0, 0.0, 2_000_000.0, 0, 0.0, -300_000.0, 2_300_000.0, "QTY_DELTA_MIDPRICE"))
+                cc.commit()
+                cc.close()
+                os.environ["SRC_DB_PATH"] = cex_db
+                arb._cex_flow_cache = None
+                arb._cex_flow_cache_path = None
+
+                # 1. 远古深跌 (-60%, 220d) 但近期平稳 (+4%, dd30=-5%) + 伪充值(币量流负) → 释放为 ACC，零假充值
+                t_old_drop = TokenEngineData(
+                    chain="bsc", token_address="0xinv8a", token_symbol="SYMDRIFT",
+                    master_signal="DIAMOND", unified_signal="DIAMOND", whale_level="HIGH",
+                    price_now_ret=-60.0, price_ref_age_days=220,
+                    ret_24h_asof=0.8, rolling_7d_ret_strict=4.0, drawdown_30d_pct=-5.0,
+                    acc_hold_pct=6.5, price_usd=0.1,
+                )
+                r_rel = arb.arbitrate(t_old_drop, scan_time=now_s)
+                c_rel = pfr.calculate_fit_calibration(r_rel, t_old_drop)
+                self.assertEqual(r_rel.meta_verdict, "ACC")
+                self.assertNotEqual(r_rel.lifecycle_status, "DECAY_BREAKDOWN")
+                self.assertNotEqual(c_rel.lifecycle_status, "DECAY_BREAKDOWN")
+                self.assertNotIn("CEX_QTY_INFLOW_PRESSURE", [a["code"] for a in r_rel.gate_atoms])
+                for banned in ("CEX充值", "充值抛压", "充值套现"):
+                    self.assertNotIn(banned, r_rel.dump_reasons)
+
+                # 2. 远古大涨 (+500%) 但近期急跌 (r7=-25%, dd30=-28%) → 强制 DIST/DECAY_BREAKDOWN 且 fit_delta == 0.0 (零双重扣分)
+                t_fresh_crash = TokenEngineData(
+                    chain="bsc", token_address="0xinv8b", token_symbol="SYMCRASH",
+                    master_signal="DIAMOND", unified_signal="DIAMOND", whale_level="HIGH",
+                    price_now_ret=500.0, price_ref_age_days=220,
+                    ret_24h_asof=-8.0, rolling_7d_ret_strict=-25.0, drawdown_30d_pct=-28.0,
+                    acc_hold_pct=6.5, price_usd=1.2,
+                )
+                r_brk = arb.arbitrate(t_fresh_crash, scan_time=now_s)
+                c_brk = pfr.calculate_fit_calibration(r_brk, t_fresh_crash)
+                self.assertEqual(r_brk.meta_verdict, "DIST")
+                self.assertEqual(r_brk.lifecycle_status, "DECAY_BREAKDOWN")
+                self.assertEqual(r_brk.gate_source, "GATE_V2")
+                self.assertEqual(c_brk.lifecycle_status, "DECAY_BREAKDOWN")
+                self.assertEqual(c_brk.fit_delta, 0.0)
+                self.assertAlmostEqual(c_brk.calibrated_score, max(0.0, r_brk.meta_score), places=2)
+                self.assertIn("ROLLING_7D_DROP", [a["code"] for a in r_brk.gate_atoms])
+
+                # 3. 估值差 +$2M 但原生币量流 -$0.3M 且 r7=-9% → 仍不触发伪 CEX 充值破位
+                t_no_fake = TokenEngineData(
+                    chain="bsc", token_address="0xinv8c", token_symbol="SYMDRIFT",
+                    master_signal="DIAMOND", unified_signal="DIAMOND", whale_level="HIGH",
+                    ret_24h_asof=-2.0, rolling_7d_ret_strict=-9.0, drawdown_30d_pct=-10.0,
+                    acc_hold_pct=6.5, price_usd=0.1,
+                )
+                r_nf = arb.arbitrate(t_no_fake, scan_time=now_s)
+                self.assertEqual(r_nf.meta_verdict, "ACC")
+                self.assertNotIn("CEX_QTY_INFLOW_PRESSURE", [a["code"] for a in r_nf.gate_atoms])
+        finally:
+            config.DRAWDOWN_GATE_V2_ENABLED = old_v2
+            config.LOW_ACC_STAKE_GATE_ENABLED = old_stake
+
+    def test_inv9_low_acc_stake_gate_and_unified_g4(self):
+        """INV-9: 微仓占比 <1.0% 抑制 ACC->WATCH；[1.0%,2.5%) 封顶 L2-Bet 与阻止 DIAMOND；>=2.5% 放行。"""
+        import config
+        from collector import TokenEngineData
+        import arbitrator as arb
+        import price_fit_radar as pfr
+
+        old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
+        old_stake = config.LOW_ACC_STAKE_GATE_ENABLED
+        config.DRAWDOWN_GATE_V2_ENABLED = True
+        config.LOW_ACC_STAKE_GATE_ENABLED = True
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                empty_src = str(Path(td) / "empty.db")
+                sqlite3.connect(empty_src).close()
+                os.environ["SRC_DB_PATH"] = empty_src
+                arb._cex_flow_cache = None
+                arb._cex_flow_cache_path = None
+
+                # 0.6% 粉尘微仓 → NEUTRAL / WATCHLIST / WATCH
+                t_micro = TokenEngineData(
+                    chain="bsc", token_address="0xinv9a", token_symbol="SYMMICRO",
+                    master_signal="DIAMOND", unified_signal="DIAMOND", whale_level="HIGH",
+                    rolling_7d_ret_strict=5.0, drawdown_30d_pct=-4.0, acc_hold_pct=0.6,
+                )
+                r_m = arb.arbitrate(t_micro)
+                c_m = pfr.calculate_fit_calibration(r_m, t_micro)
+                self.assertEqual(r_m.meta_verdict, "NEUTRAL")
+                self.assertEqual(r_m.stage, "WATCHLIST")
+                self.assertEqual(r_m.confidence_tier, "WATCH")
+                self.assertEqual(c_m.lifecycle_status, "NORMAL")
+
+                # 2.1% 偏低占比 → 折价 0.80 且封顶 L2-Bet，禁止 ULTRA_ACC / ACCELERATING
+                t_low = TokenEngineData(
+                    chain="bsc", token_address="0xinv9b", token_symbol="SYMLOW",
+                    master_signal="DIAMOND", unified_signal="DIAMOND", whale_level="HIGH",
+                    rolling_7d_ret_strict=5.0, drawdown_30d_pct=-4.0, acc_hold_pct=2.1,
+                )
+                r_l = arb.arbitrate(t_low)
+                r_l.consec_acc = 10
+                t_low.retention_7d = 85.0
+                c_l = pfr.calculate_fit_calibration(r_l, t_low)
+                self.assertEqual(r_l.meta_verdict, "ACC")
+                self.assertEqual(r_l.confidence_tier, "L2-Bet")
+                self.assertNotEqual(r_l.lifecycle_status, "ULTRA_ACC")
+                self.assertNotEqual(c_l.lifecycle_status, "ACCELERATING")
+                self.assertLessEqual(c_l.fit_delta, 0.0)
+                self.assertIn("LOW_ACC_STAKE_CAP", [a["code"] for a in r_l.gate_atoms])
+
+                # 6.0% 正常占比 → 晋升 L1-Alpha / ULTRA_ACC
+                t_ok = TokenEngineData(
+                    chain="bsc", token_address="0xinv9c", token_symbol="SYMOK",
+                    master_signal="DIAMOND", unified_signal="DIAMOND", whale_level="HIGH",
+                    rolling_7d_ret_strict=5.0, drawdown_30d_pct=-4.0, acc_hold_pct=6.0,
+                )
+                r_o = arb.arbitrate(t_ok)
+                self.assertEqual(r_o.meta_verdict, "ACC")
+                self.assertEqual(r_o.confidence_tier, "L1-Alpha")
+                self.assertEqual(r_o.lifecycle_status, "ULTRA_ACC")
+        finally:
+            config.DRAWDOWN_GATE_V2_ENABLED = old_v2
+            config.LOW_ACC_STAKE_GATE_ENABLED = old_stake
+
+        # unified-scan G4 验证（独立模块加载避免 config 冲突）
+        import importlib.util
+        us_dir = str(ROOT / "unified-scan")
+        saved_cfg = sys.modules.pop("config", None)
+        sys.path.insert(0, us_dir)
+        try:
+            spec = importlib.util.spec_from_file_location("us_ve_inv9", str(ROOT / "unified-scan" / "verdict_engine.py"))
+            ve = importlib.util.module_from_spec(spec)
+            sys.modules["us_ve_inv9"] = ve
+            spec.loader.exec_module(ve)
+            base_args = dict(
+                diamond={"triggered": True, "acc_count": 61, "dex_verified_pct": 95.0, "flow_coverage": 1.0},
+                a2={"triggered": False}, a3={"triggered": False}, cex={"a4": {}, "d1": {}},
+                profiler={"triggered": False}, drift={"triggered": False},
+                concentration={"triggered": False}, market={"pool_lp_usd": 500000.0, "vl_ratio": 0.5, "pool_volume_24h": 50000.0},
+                token_info={"chain": "bsc", "token_address": "0xus1", "token_symbol": "SYMUNIF", "snap_count": 5},
+            )
+            r_low_u = ve.evaluate(**base_args, acc_hold_pct=2.14)
+            self.assertEqual(r_low_u.verdict, "MODERATE_ACC")
+            self.assertTrue(any("G4(LOW_ACC_STAKE=" in s for s in r_low_u.triggered))
+
+            r_ok_u = ve.evaluate(**base_args, acc_hold_pct=6.5)
+            self.assertEqual(r_ok_u.verdict, "DIAMOND")
+        finally:
+            if us_dir in sys.path:
+                sys.path.remove(us_dir)
+            sys.modules.pop("config", None)
+            sys.modules.pop("us_ve_inv9", None)
+            if saved_cfg is not None:
+                sys.modules["config"] = saved_cfg
+
+    def test_inv10_token_history_v2_dual_write_and_fallback(self):
+        """INV-10: token_history_v2 跨链同址双写互不覆盖，旧 chain='' 归档无损迁入且兼容回退读取。"""
+        import history_report as hr
+        from asof_price_metrics import fetch_latest_token_history_row
+
+        with tempfile.TemporaryDirectory() as td:
+            sum_p = str(Path(td) / "sum_v2.db")
+            src_p = str(Path(td) / "src_v2.db")
+            sqlite3.connect(src_p).close()
+
+            sumc = sqlite3.connect(sum_p)
+            sumc.row_factory = sqlite3.Row
+            hr.ensure_token_history_table(sumc)
+            # 写入一条旧 chain='' 归档记录（验证无损迁入且旧表零丢失）
+            sumc.execute(
+                "INSERT INTO token_history (computed_date, chain, token_address, token_symbol, price_now_ret, entry_price) "
+                "VALUES ('2026-12-01', '', '0xlegacy', 'SYMLG', -12.5, 0.5)"
+            )
+            sumc.commit()
+
+            hr.SRC_DB = src_p
+            bt_data = [
+                {"addr": "0xsame", "symbol": "SYMDUP", "chain": "bsc", "date": "2026-10-01", "signal": "DIAMOND", "entry": 1.0, "ret_now": 10.0},
+                {"addr": "0xsame", "symbol": "SYMDUP", "chain": "eth", "date": "2026-10-02", "signal": "RED", "entry": 2.0, "ret_now": -5.0},
+            ]
+            hr.save_token_history(sumc, bt_data=bt_data, mig_data=[], ts_data=[])
+
+            # 旧表旧归档记录零丢失
+            leg_old = sumc.execute("SELECT price_now_ret FROM token_history WHERE token_address='0xlegacy'").fetchone()
+            self.assertIsNotNone(leg_old)
+            self.assertAlmostEqual(leg_old["price_now_ret"], -12.5, places=2)
+
+            # v2 表同时保留 bsc 与 eth 两条同址记录且互不覆盖
+            v2_rows = sumc.execute(
+                "SELECT chain, token_address, price_now_ret FROM token_history_v2 WHERE token_address='0xsame' ORDER BY chain"
+            ).fetchall()
+            self.assertEqual(len(v2_rows), 2)
+            self.assertEqual(v2_rows[0]["chain"], "bsc")
+            self.assertAlmostEqual(v2_rows[0]["price_now_ret"], 10.0, places=2)
+            self.assertEqual(v2_rows[1]["chain"], "eth")
+            self.assertAlmostEqual(v2_rows[1]["price_now_ret"], -5.0, places=2)
+
+            # 读取隔离：查 bsc 得 +10.0，查 eth 得 -5.0，查旧空链归档得 -12.5
+            rb = fetch_latest_token_history_row(sumc, "bsc", "0xsame", "chain, price_now_ret", prefer_v2=True)
+            re = fetch_latest_token_history_row(sumc, "eth", "0xsame", "chain, price_now_ret", prefer_v2=True)
+            rl = fetch_latest_token_history_row(sumc, "sol", "0xlegacy", "chain, price_now_ret", prefer_v2=True)
+            self.assertAlmostEqual(rb["price_now_ret"], 10.0, places=2)
+            self.assertAlmostEqual(re["price_now_ret"], -5.0, places=2)
+            self.assertAlmostEqual(rl["price_now_ret"], -12.5, places=2)
+            sumc.close()
 
 if __name__ == "__main__":
     unittest.main()

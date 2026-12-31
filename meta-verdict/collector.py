@@ -19,7 +19,7 @@ from coverage_helper import bj_cutoff_str, compute_flow_coverage, get_min_flow_c
 _MV_DIR = str(_Path(__file__).resolve().parent)
 if _MV_DIR not in _sys.path:
     _sys.path.insert(0, _MV_DIR)
-from asof_price_metrics import compute_asof_price_metrics
+from asof_price_metrics import compute_asof_price_metrics, fetch_latest_token_history_row
 logger = logging.getLogger("meta-verdict")
 
 
@@ -51,6 +51,7 @@ class TokenEngineData:
     top10_hold:         float = 0.0
     top2_hold:          float = 0.0
     lp_locked_ratio:    float = 0.0
+    acc_hold_pct:       float | None = None
 
     # master-scan
     master_signal:  str = ""
@@ -266,7 +267,27 @@ def collect_all_tokens(conn: sqlite3.Connection, as_of_time: str | None = None) 
         tokens[k].institutional_hold = r["institutional_hold"] or 0.0
         tokens[k].top10_hold     = r["top10_hold"] or 0.0
         tokens[k].top2_hold      = r["top2_hold"] or 0.0
+        if "acc_hold_pct" in r.keys() and r["acc_hold_pct"] is not None:
+            tokens[k].acc_hold_pct = round(float(r["acc_hold_pct"]), 4)
         tokens[k].engine_hits += 1
+
+    # 补查全量最新 unified_results.acc_hold_pct（不限 verdict != NEUTRAL，避免微仓门禁缺值）
+    try:
+        uni_all = conn.execute("""
+            SELECT u.chain, u.token_address, u.acc_hold_pct
+            FROM unified_results u
+            INNER JOIN (
+                SELECT chain, token_address, MAX(scan_time) AS latest
+                FROM unified_results GROUP BY chain, token_address
+            ) m ON u.chain=m.chain AND u.token_address=m.token_address AND u.scan_time=m.latest
+            WHERE u.acc_hold_pct IS NOT NULL
+        """).fetchall()
+        for ur in uni_all:
+            uk = key(ur["chain"], ur["token_address"])
+            if uk in tokens and tokens[uk].acc_hold_pct is None:
+                tokens[uk].acc_hold_pct = round(float(ur["acc_hold_pct"]), 4)
+    except Exception as _eu:
+        logger.debug("补查 unified_results.acc_hold_pct 跳过: %s", _eu)
 
     # ── 4. whale-scan ──
     rows = conn.execute("""
@@ -449,6 +470,17 @@ def collect_all_tokens(conn: sqlite3.Connection, as_of_time: str | None = None) 
 
                 if row_t_latest and row_t_latest[0]:
                     latest_snap_time = row_t_latest[0]
+                    if t.acc_hold_pct is None and "is_accumulating" in bh_cols_set and "hold_percentage" in bh_cols_set:
+                        try:
+                            _ahp_r = src_conn.execute(f"""
+                                SELECT SUM(CASE WHEN is_accumulating=1 THEN hold_percentage ELSE 0 END)
+                                FROM bubblemap_holders
+                                WHERE chain = ? AND token_address = ? AND snapshot_time = ?{s3_sql}
+                            """, (t.chain, t.token_address, latest_snap_time)).fetchone()
+                            if _ahp_r and _ahp_r[0] is not None:
+                                t.acc_hold_pct = round(float(_ahp_r[0]), 4)
+                        except Exception:
+                            pass
 
                     # Step 0: 计算最新净快照真实用户流水覆盖率 (flow_coverage >= 0.50 门禁)
                     if has_buy_amt_usd:
@@ -645,13 +677,12 @@ def collect_all_tokens(conn: sqlite3.Connection, as_of_time: str | None = None) 
         # 价格偏离度与历史回测收益补全 (查主库 token_history，兼容 chain 为空情况)
         try:
             for k, t in tokens.items():
-                row_th = conn.execute("""
-                    SELECT price_now_ret, retention_7d, resilience_index, signal_first_seen, rolling_7d_ret, computed_date
-                    FROM token_history
-                    WHERE lower(token_address) = lower(?)
-                      AND (lower(chain) = lower(?) OR chain = '' OR chain IS NULL)
-                    ORDER BY (chain != '') DESC, computed_date DESC LIMIT 1
-                """, (t.token_address, t.chain or '')).fetchone()
+                row_th = fetch_latest_token_history_row(
+                    conn,
+                    t.chain or "",
+                    t.token_address,
+                    "price_now_ret, retention_7d, resilience_index, signal_first_seen, rolling_7d_ret, computed_date",
+                )
                 if row_th:
                     if row_th["price_now_ret"] is not None:
                         t.price_now_ret = round(float(row_th["price_now_ret"]), 2)

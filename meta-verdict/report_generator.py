@@ -157,7 +157,7 @@ def generate_report(
         f"",
         f"## 🚦 第一屏：全局红绿灯决策态势 (Executive Traffic Lights)",
         f"",
-        f"| 决策分类 | 代币 | 仲裁 / 校准分 (链上轨) | 现价 (24h/7d严格滚动 \\| 旧累计@基准日) | CEX 储备变化 (币量流/估值差代理) | 拟合生命周期 (Δfit / 影子v2) | 命中原子条件 | 推荐应对策略 |",
+        f"| 决策分类 | 代币 | 仲裁 / 校准分 (链上轨) | 现价 (24h/7d/30d回撤 \\| 旧累计@基准日) | CEX 储备变化 (币量流/估值差代理) | 拟合生命周期 (Δfit / 影子v2) | 命中原子条件 | 推荐应对策略 |",
         f"| :--- | :--- | :---: | :---: | :---: | :---: | :--- | :--- |",
     ]
 
@@ -172,8 +172,10 @@ def generate_report(
         p_str = format_price(p_val) if p_val > 0 else "—"
         _r24 = getattr(r, "ret_24h_asof", None)
         _r7s = getattr(r, "rolling_7d_ret_strict", None)
+        _dd30 = getattr(r, "drawdown_30d_pct", None)
         _r24_s = f"{_r24:+.1f}%" if _r24 is not None else "N/A"
         _r7_s = f"{_r7s:+.1f}%" if _r7s is not None else "N/A"
+        _dd30_s = f"{_dd30:+.1f}%" if _dd30 is not None else "N/A"
         ret_val = getattr(r, "price_now_ret", None)
         _ref_d = getattr(r, "price_ref_date", None)
         _ref_age = getattr(r, "price_ref_age_days", None)
@@ -182,7 +184,7 @@ def generate_report(
             _cum_s = f"{_cum_s}@{_ref_d}/{_ref_age}d"
         elif _ref_d:
             _cum_s = f"{_cum_s}@{_ref_d}"
-        price_disp = f"{p_str} ({_r24_s}/{_r7_s} \\| 旧:{_cum_s})"
+        price_disp = f"{p_str} ({_r24_s}/{_r7_s}/30dDD:{_dd30_s} \\| 旧:{_cum_s})"
 
         cex_disp = getattr(r, "cex_flow_desc", "") or "NOT_EVALUATED (无CEX映射)"
 

@@ -180,29 +180,43 @@ def resolve_archived_entry_from_history(
     if not addr:
         return None
     try:
-        th_cols = {r[1] for r in sumdb.execute("PRAGMA table_info(token_history)").fetchall()}
+        try:
+            import config as _gcfg
+            _prefer_v2 = bool(getattr(_gcfg, "TOKEN_HISTORY_V2_READ_ENABLED", True))
+        except Exception:
+            _prefer_v2 = True
+        _has_v2 = bool(_prefer_v2 and sumdb.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='token_history_v2'"
+        ).fetchone())
         ch_norm = str(chain or "").strip().lower()
-        if "chain" in th_cols and ch_norm:
-            rows = sumdb.execute(
-                """SELECT computed_date, entry_price, price_7d_ret, price_14d_ret, mdd
-                   FROM token_history
-                   WHERE LOWER(token_address)=LOWER(?)
-                     AND (LOWER(chain)=? OR chain='' OR chain IS NULL)
-                     AND entry_price > 0
-                     AND computed_date < ?
-                   ORDER BY (COALESCE(chain, '') != '') DESC, computed_date ASC""",
-                (addr, ch_norm, min_date),
-            ).fetchall()
-        else:
-            rows = sumdb.execute(
-                """SELECT computed_date, entry_price, price_7d_ret, price_14d_ret, mdd
-                   FROM token_history
-                   WHERE LOWER(token_address)=LOWER(?)
-                     AND entry_price > 0
-                     AND computed_date < ?
-                   ORDER BY computed_date ASC""",
-                (addr, min_date),
-            ).fetchall()
+        rows = []
+        for _tbl in (("token_history_v2", "token_history") if _has_v2 else ("token_history",)):
+            th_cols = {r[1] for r in sumdb.execute(f"PRAGMA table_info({_tbl})").fetchall()}
+            if not th_cols:
+                continue
+            if "chain" in th_cols and ch_norm:
+                rows = sumdb.execute(
+                    f"""SELECT computed_date, entry_price, price_7d_ret, price_14d_ret, mdd
+                       FROM {_tbl}
+                       WHERE LOWER(token_address)=LOWER(?)
+                         AND (LOWER(COALESCE(chain,''))=? OR COALESCE(chain,'')='')
+                         AND entry_price > 0
+                         AND computed_date < ?
+                       ORDER BY (LOWER(COALESCE(chain,''))=?) DESC, computed_date ASC""",
+                    (addr, ch_norm, min_date, ch_norm),
+                ).fetchall()
+            else:
+                rows = sumdb.execute(
+                    f"""SELECT computed_date, entry_price, price_7d_ret, price_14d_ret, mdd
+                       FROM {_tbl}
+                       WHERE LOWER(token_address)=LOWER(?)
+                         AND entry_price > 0
+                         AND computed_date < ?
+                       ORDER BY computed_date ASC""",
+                    (addr, min_date),
+                ).fetchall()
+            if rows:
+                break
     except Exception:
         return None
 

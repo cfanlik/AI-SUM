@@ -154,3 +154,9 @@ G3_DEAD_POOL_VOL: float = 100.0      # Vol24h < $100 → 联合触发死池否�
 # ════════════════════════════════════════════════════════════
 REPORT_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "report", "unified")
 Path(REPORT_DIR).mkdir(parents=True, exist_ok=True)
+
+# ════════════════════════════════════════════════════════════
+# G4: 微仓占比准入约束 (P2)
+# ════════════════════════════════════════════════════════════
+LOW_ACC_STAKE_GATE_ENABLED: bool = os.environ.get("LOW_ACC_STAKE_GATE_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+MIN_DIAMOND_ACC_HOLD_PCT: float = float(os.environ.get("MIN_DIAMOND_ACC_HOLD_PCT", "2.5"))

@@ -145,6 +145,8 @@ class MetaResult:
     cex_window_min_h:         float | None = None
     cex_window_max_h:         float | None = None
     cex_exchange_count:       int | None = None
+    acc_hold_pct:             float | None = None
+    stake_tier:               str = "NOT_EVALUATED"
 
 
 # ── 全局 CEX 资金流缓存与 Watchdog 熔断机制 ──
@@ -278,16 +280,23 @@ def calculate_resilience_norm(raw_val: float | None) -> float | None:
         return 0.5
 
 
-def get_prev_consec_acc(conn: sqlite3.Connection, chain: str, token_address: str) -> int:
-    """获取代币在当前快照之前的历史连续 ACC 轮次"""
+def get_prev_consec_acc(conn: sqlite3.Connection, chain: str, token_address: str, before_scan_time: str = "") -> int:
+    """获取代币在当前快照之前的历史连续 ACC 轮次（传 before_scan_time 时严格防未来穿越）。"""
     if not conn:
         return 0
     try:
-        cursor = conn.execute("""
-            SELECT meta_verdict FROM meta_snapshots
-            WHERE chain = ? AND lower(token_address) = lower(?)
-            ORDER BY scan_time DESC LIMIT 30
-        """, (chain, token_address.lower()))
+        if before_scan_time:
+            cursor = conn.execute("""
+                SELECT meta_verdict FROM meta_snapshots
+                WHERE chain = ? AND lower(token_address) = lower(?) AND scan_time < ?
+                ORDER BY scan_time DESC LIMIT 30
+            """, (chain, token_address.lower(), before_scan_time))
+        else:
+            cursor = conn.execute("""
+                SELECT meta_verdict FROM meta_snapshots
+                WHERE chain = ? AND lower(token_address) = lower(?)
+                ORDER BY scan_time DESC LIMIT 30
+            """, (chain, token_address.lower()))
         rows = cursor.fetchall()
         consec = 0
         for r in rows:
@@ -537,7 +546,9 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
             res.cex_flow_desc = "NOT_EVALUATED (无CEX映射)"
             res.cex_flow_basis = "SYMBOL_AGG_UNMAPPED" if is_dup_sym else "NOT_EVALUATED"
 
-    # ── 2.2 P2 出货风控与结构化原子归因（零改动惩罚数值以保 P0 零漂移）──
+    # ── 2.2 出货风控与结构化原子归因（按 DRAWDOWN_GATE_V2_ENABLED 分流 V1/V2）──
+    _v2_on = bool(getattr(config, "DRAWDOWN_GATE_V2_ENABLED", False))
+    _stake_gate_on = bool(getattr(config, "LOW_ACC_STAKE_GATE_ENABLED", True))
     _dump_penalty = 0.0
     _c_pen = 0.0
     _o_pen = 0.0
@@ -550,8 +561,8 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     _ref_tag = f"cum@{_ref_date}(age={_ref_age}d)" if _ref_date else "cum@UNKNOWN"
     _ref_disp = f", 基准{_ref_date}/{_ref_age}d" if (_ref_date and _ref_age is not None) else (f", 基准{_ref_date}" if _ref_date else "")
 
-    # 维度 A: 价格偏离连续平滑惩罚算子
-    if t.price_now_ret is not None and t.price_now_ret <= -30.0:
+    # 维度 A: 价格偏离连续平滑惩罚算子（仅 V1 旧模式启用；V2 由 evaluate_drawdown_gate_v2 统一接管）
+    if (not _v2_on) and t.price_now_ret is not None and t.price_now_ret <= -30.0:
         p_loss = abs(t.price_now_ret)
         ratio = min(1.0, (p_loss - 30.0) / (70.0 - 30.0))
         p_pen = round(1.0 + 2.0 * ratio, 2)
@@ -607,8 +618,8 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         })
         _dump_reasons.append(f"opus出货({t.opus_verdict},{t.opus_dist_conf:.0f}%)")
 
-    # 维度 D: 诱多套牢背离算子 (BDC)
-    if t.price_now_ret is not None and t.price_now_ret <= -50.0:
+    # 维度 D: 诱多套牢背离算子 (BDC)（仅 V1 旧模式启用）
+    if (not _v2_on) and t.price_now_ret is not None and t.price_now_ret <= -50.0:
         h_gain = max(0.0, t.hold_delta_72h_pct or 0.0)
         p_loss_ratio = min(1.0, abs(t.price_now_ret) / 100.0)
         opus_factor = 0.5 + 0.5 * (t.opus_dist_conf / 100.0 if t.opus_verdict in ("SLOW_DISTRIBUTION", "DISTRIBUTING") else 0.0)
@@ -626,7 +637,7 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
 
     # ── 维度 E: 逐个原子拆开写入（未命中 CEX_INFLOW_DUMP 严禁出现 CEX充值 / 充值抛压 / 充值套现）──
     is_breakdown = False
-    if t.price_now_ret is not None and t.price_now_ret <= -18.0:
+    if (not _v2_on) and t.price_now_ret is not None and t.price_now_ret <= -18.0:
         hit_cex_inflow = (res.cex_flow_status == "INFLOW_DUMP")
         hit_vl = (t.vl_ratio > 12.0)
         hit_drop50 = (t.price_now_ret <= -50.0)
@@ -672,13 +683,6 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
                 })
                 _dump_reasons.append(f"累计收益破位({ret_disp}, 仅价格规则)")
 
-    res.gate_atoms = _gate_atoms
-    res.gate_atoms_json = json.dumps(_gate_atoms, ensure_ascii=False)
-    if _dump_penalty > 0:
-        res.meta_score = round(res.meta_score - _dump_penalty, 2)
-        res.dump_penalty = round(_dump_penalty, 2)
-        res.dump_reasons = "; ".join(_dump_reasons)
-
     # 透传偏离度数据供报告层展示
     res.price_now_ret = t.price_now_ret
     res.hold_delta_72h_pct = t.hold_delta_72h_pct
@@ -689,31 +693,104 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     res.price_ref_age_days = getattr(t, "price_ref_age_days", None)
     res.rolling_7d_ret = getattr(t, "rolling_7d_ret", None)
     res.acc_count_latest = t.acc_count_latest
-    # 透传同刻无穿越行情并计算影子门禁 v2（绝不影响旧 8 列）
+    res.acc_hold_pct = getattr(t, "acc_hold_pct", None)
+
+    # 透传同刻无穿越行情并统一运行 evaluate_drawdown_gate_v2（V1 模式仅影子落列；V2 模式正式接管）
     res.price_as_of_ts = getattr(t, "price_as_of_ts", None)
     res.ret_24h_asof = getattr(t, "ret_24h_asof", None)
     res.rolling_7d_ret_strict = getattr(t, "rolling_7d_ret_strict", None)
     res.drawdown_30d_pct = getattr(t, "drawdown_30d_pct", None)
+    _shadow_res = {
+        "shadow_gate_status": "NOT_EVALUATED",
+        "shadow_verdict_v2": "NOT_EVALUATED",
+        "is_breakdown": False,
+        "price_penalty": 0.0,
+        "price_drawdown_gate": "NOT_EVALUATED",
+        "gate_atoms_v2": [],
+        "reasons_v2": [],
+        "stake_tier": "NOT_EVALUATED",
+    }
     try:
         from asof_price_metrics import evaluate_drawdown_gate_v2
         _shadow_res = evaluate_drawdown_gate_v2(
             {
+                "ret_24h_asof": res.ret_24h_asof,
                 "rolling_7d_ret_strict": res.rolling_7d_ret_strict,
                 "drawdown_30d_pct": res.drawdown_30d_pct,
+                "price_as_of_ts": res.price_as_of_ts,
             },
             cex_qty_net_flow_usd=res.cex_qty_net_flow_usd,
+            cex_val_net_flow_usd=res.cex_flow_net_usd if flow_info else None,
             vl_ratio=t.vl_ratio,
             cum_ret=t.price_now_ret,
-            acc_hold_pct=getattr(t, "acc_hold_pct", None),
+            acc_hold_pct=res.acc_hold_pct,
+            is_dup_sym=is_dup_sym,
+            as_of_ts=_as_of_ts,
+            r7_breakdown_pct=float(getattr(config, "V2_R7_BREAKDOWN_PCT", -15.0)),
+            dd30_breakdown_pct=float(getattr(config, "V2_DD30_BREAKDOWN_PCT", -30.0)),
+            dd30_warn_pct=float(getattr(config, "V2_DD30_WARN_PCT", -20.0)),
+            r24_crash_pct=float(getattr(config, "V2_R24_CRASH_PCT", -20.0)),
+            cex_qty_inflow_usd=float(getattr(config, "V2_CEX_QTY_INFLOW_USD", 1_000_000.0)),
+            micro_acc_veto_pct=float(getattr(config, "V2_MICRO_ACC_VETO_PCT", 1.0)),
+            low_acc_cap_pct=float(getattr(config, "V2_LOW_ACC_CAP_PCT", 2.5)),
         )
         res.shadow_gate_status = _shadow_res["shadow_gate_status"]
         res.shadow_verdict_v2 = _shadow_res["shadow_verdict_v2"]
+        res.stake_tier = _shadow_res.get("stake_tier", "NOT_EVALUATED")
     except Exception:
         res.shadow_gate_status = "NOT_EVALUATED"
         res.shadow_verdict_v2 = "NOT_EVALUATED"
+        res.stake_tier = "NOT_EVALUATED"
 
-    # C2-2/V1 正交纯链上筹码分与 verdict（剥离 p_pen 与 -50% 价格破位扣分，保留 opus_score - _o_pen 幅度防 DIST=0 致盲）
-    if res.cex_flow_status == "INFLOW_DUMP":
+    if _v2_on:
+        is_breakdown = bool(_shadow_res.get("is_breakdown", False))
+        _v2_pen = float(_shadow_res.get("price_penalty", 0.0) or 0.0)
+        if _v2_pen > 0:
+            _dump_penalty += _v2_pen
+        _gate_atoms.extend(_shadow_res.get("gate_atoms_v2", []))
+        _dump_reasons.extend(_shadow_res.get("reasons_v2", []))
+
+    _micro_veto_hit = False
+    _low_cap_hit = False
+    _pre_stake_score = round(res.meta_score - _dump_penalty, 2)
+    if _v2_on and _stake_gate_on and (not is_breakdown) and _pre_stake_score >= 3.0:
+        if res.stake_tier == "LOW_ACC_STAKE_CAP":
+            _low_cap_hit = True
+            _dump_penalty += 0.80
+            _gate_atoms.append({
+                "code": "LOW_ACC_STAKE_CAP",
+                "actual": round(float(res.acc_hold_pct), 4) if res.acc_hold_pct is not None else None,
+                "threshold": float(getattr(config, "V2_LOW_ACC_CAP_PCT", 2.5)),
+                "window": "latest_snapshot",
+                "as_of": _as_of_ts,
+                "penalty": 0.80,
+            })
+            _dump_reasons.append(f"吸筹持仓占比偏低({res.acc_hold_pct:.2f}%<{float(getattr(config, 'V2_LOW_ACC_CAP_PCT', 2.5)):.1f}%, 限制L1晋升)")
+        elif res.stake_tier == "MICRO_ACC_STAKE_VETO":
+            _micro_veto_hit = True
+            _gate_atoms.append({
+                "code": "MICRO_ACC_STAKE_VETO",
+                "actual": round(float(res.acc_hold_pct), 4) if res.acc_hold_pct is not None else None,
+                "threshold": float(getattr(config, "V2_MICRO_ACC_VETO_PCT", 1.0)),
+                "window": "latest_snapshot",
+                "as_of": _as_of_ts,
+                "penalty": 0.0,
+            })
+            _dump_reasons.append(f"微仓分散吸筹({res.acc_hold_pct:.2f}%<{float(getattr(config, 'V2_MICRO_ACC_VETO_PCT', 1.0)):.1f}%, 抑制ACC信号)")
+
+    res.gate_atoms = _gate_atoms
+    res.gate_atoms_json = json.dumps(_gate_atoms, ensure_ascii=False)
+    if _dump_penalty > 0:
+        res.meta_score = round(res.meta_score - _dump_penalty, 2)
+        res.dump_penalty = round(_dump_penalty, 2)
+    if _dump_reasons:
+        res.dump_reasons = "; ".join(_dump_reasons)
+
+    # C2-2 正交纯链上筹码分与 verdict（剥离价格破位与微仓扣分；V2 下有原生币量流且无流入时不误扣 _cex_only_pen）
+    if _v2_on:
+        if any(a.get("code") == "CEX_QTY_INFLOW_PRESSURE" for a in _gate_atoms):
+            _cex_only_pen = 2.50
+    elif res.cex_flow_status == "INFLOW_DUMP":
         _cex_only_pen = 2.50
     res.chain_flow_score = round(raw_total - _c_pen - _o_pen - _cex_only_pen, 2)
     res.opus_scale_tag = "LEGACY_REL_PCT"
@@ -726,20 +803,24 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     else:
         res.chain_flow_verdict = "NEUTRAL"
 
-    if t.price_now_ret is None:
-        res.price_drawdown_gate = "NOT_EVALUATED"
-    elif t.price_now_ret <= -70.0:
-        res.price_drawdown_gate = "DECAY_70"
-    elif t.price_now_ret <= -50.0:
-        res.price_drawdown_gate = "DECAY_50"
-    elif t.price_now_ret <= -15.0:
-        res.price_drawdown_gate = "WARN_15"
+    if _v2_on:
+        res.price_drawdown_gate = _shadow_res.get("price_drawdown_gate", "NOT_EVALUATED")
+        res.gate_source = "GATE_V2" if is_breakdown else "NONE"
     else:
-        res.price_drawdown_gate = "PASS"
-    res.gate_source = "ARBITRATOR" if is_breakdown else "NONE"
+        if t.price_now_ret is None:
+            res.price_drawdown_gate = "NOT_EVALUATED"
+        elif t.price_now_ret <= -70.0:
+            res.price_drawdown_gate = "DECAY_70"
+        elif t.price_now_ret <= -50.0:
+            res.price_drawdown_gate = "DECAY_50"
+        elif t.price_now_ret <= -15.0:
+            res.price_drawdown_gate = "WARN_15"
+        else:
+            res.price_drawdown_gate = "PASS"
+        res.gate_source = "ARBITRATOR" if is_breakdown else "NONE"
 
     # 3. 判定 meta_verdict & stage
-    is_force_dist = (t.price_now_ret is not None and t.price_now_ret <= -70.0)
+    is_force_dist = (not _v2_on) and (t.price_now_ret is not None and t.price_now_ret <= -70.0)
     if is_breakdown:
         res.meta_verdict = "DIST"
         res.stage = "DISTRIBUTING"
@@ -750,6 +831,11 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         res.stage = "WATCHLIST"
         res.lifecycle_status = "INSUFFICIENT_FLOW_COVERAGE"
         res.fit_action_guide = "新入池流水覆盖不足(<50%)，仅作观察等待补齐基线"
+    elif _micro_veto_hit:
+        res.meta_verdict = "NEUTRAL"
+        res.stage = "WATCHLIST"
+        res.lifecycle_status = "NORMAL"
+        res.fit_action_guide = "微仓分散吸筹(<1.0%)，仅观察不介入"
     elif res.meta_score >= 3.0 and not is_force_dist:
         res.meta_verdict = "ACC"
         res.stage = "ACCUMULATING"
@@ -761,15 +847,26 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         res.stage = "WATCHLIST" if res.engine_hits >= 1 else "NEUTRAL"
 
     # 4. 拟合生命周期状态判定与纠偏（纯特征驱动，彻底移除代币白/黑名单特权）
-    if (not _low_cov) and res.meta_score >= 7.0 and res.cex_flow_status in ("OUTFLOW_ACC", "NEUTRAL"):
-        if not is_breakdown and (t.price_now_ret is None or t.price_now_ret > -15.0):
-            res.lifecycle_status = "ULTRA_ACC"
-            res.fit_action_guide = "现货分批建仓 / 中长线持有"
-
-    # 高位过热纠偏: 累计暴涨且得分分歧加剧
-    if res.meta_score >= 8.0 and t.price_now_ret is not None and t.price_now_ret >= 50.0 and getattr(t, "series_std", 0) >= 1.2:
-        res.lifecycle_status = "OVERHEATING"
-        res.fit_action_guide = "现货高位止盈 / 规避追高"
+    if _v2_on:
+        _stake_ok_ultra = (not _stake_gate_on) or (res.stake_tier in ("PASS", "NOT_EVALUATED"))
+        _px_ok_ultra = (res.rolling_7d_ret_strict is None or res.rolling_7d_ret_strict > -8.0) and (res.drawdown_30d_pct is None or res.drawdown_30d_pct > -20.0)
+        if (not _low_cov) and (not _micro_veto_hit) and res.meta_score >= 7.0 and res.cex_flow_status in ("OUTFLOW_ACC", "NEUTRAL"):
+            if not is_breakdown and _stake_ok_ultra and _px_ok_ultra:
+                res.lifecycle_status = "ULTRA_ACC"
+                res.fit_action_guide = "现货分批建仓 / 中长线持有"
+        _overheat_ret = res.rolling_7d_ret_strict if res.rolling_7d_ret_strict is not None else t.price_now_ret
+        _overheat_thr = 40.0 if res.rolling_7d_ret_strict is not None else 50.0
+        if (not is_breakdown) and (not _micro_veto_hit) and res.meta_score >= 8.0 and _overheat_ret is not None and _overheat_ret >= _overheat_thr and getattr(t, "series_std", 0) >= 1.2:
+            res.lifecycle_status = "OVERHEATING"
+            res.fit_action_guide = "现货高位止盈 / 规避追高"
+    else:
+        if (not _low_cov) and res.meta_score >= 7.0 and res.cex_flow_status in ("OUTFLOW_ACC", "NEUTRAL"):
+            if not is_breakdown and (t.price_now_ret is None or t.price_now_ret > -15.0):
+                res.lifecycle_status = "ULTRA_ACC"
+                res.fit_action_guide = "现货分批建仓 / 中长线持有"
+        if res.meta_score >= 8.0 and t.price_now_ret is not None and t.price_now_ret >= 50.0 and getattr(t, "series_std", 0) >= 1.2:
+            res.lifecycle_status = "OVERHEATING"
+            res.fit_action_guide = "现货高位止盈 / 规避追高"
 
     # 4.5 真实计算 meta_score_smooth 与 resilience_index / resilience_norm
     hist_scores = list(getattr(t, "hist_scores", []) or [])
@@ -801,26 +898,30 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     res.resilience_norm = norm_val if norm_val is not None else 0.5
 
     # 5. 置信度梯队评定与真实连续吸筹轮次透传
-    prev_consec = get_prev_consec_acc(conn, t.chain, t.token_address)
+    prev_consec = get_prev_consec_acc(conn, t.chain, t.token_address, before_scan_time=scan_time)
     res.consec_acc = prev_consec + 1 if res.meta_verdict == "ACC" else 0
     res.series_std = float(getattr(t, "series_std", 0.0) or 0.0)
     if _low_cov and res.meta_verdict != "DIST":
         res.confidence_tier = "L3-Watch"
+    elif _micro_veto_hit:
+        res.confidence_tier = "WATCH"
     else:
         res.confidence_tier = determine_confidence_tier(
             t, res.meta_score, res.engine_hits, res.consec_acc,
             lifecycle_status=res.lifecycle_status,
-            cex_flow_status=res.cex_flow_status,
-            price_ret=t.price_now_ret
+            cex_flow_status="NEUTRAL" if (_v2_on and not any(a.get("code") == "CEX_QTY_INFLOW_PRESSURE" for a in _gate_atoms)) else res.cex_flow_status,
+            price_ret=None if _v2_on else t.price_now_ret
         )
+        if _low_cap_hit and res.confidence_tier in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
+            res.confidence_tier = "L2-Bet"
 
-    # 校准分初值赋值
+    # 校准分初值赋值（V2 破位已在 arbitrator 单次扣完 2.50~4.00，不再叠扣 -1.20）
     if res.lifecycle_status == "ULTRA_ACC":
         res.fit_score_delta = 1.10
     elif res.lifecycle_status == "OVERHEATING":
         res.fit_score_delta = -0.50
     elif res.lifecycle_status == "DECAY_BREAKDOWN":
-        res.fit_score_delta = -1.20
+        res.fit_score_delta = 0.0 if _v2_on else -1.20
     else:
         res.fit_score_delta = 0.0
     res.calibrated_score = round(max(0.0, res.meta_score + res.fit_score_delta), 2)

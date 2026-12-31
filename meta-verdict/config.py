@@ -11,9 +11,10 @@ def _read_env(key, default=""):
     if env_val:
         return env_val.strip()
     try:
-        for line in open(_env_path):
-            if line.startswith(f"{key}="):
-                return line.split("=", 1)[1].strip()
+        with open(_env_path, encoding="utf-8") as _ef:
+            for line in _ef:
+                if line.startswith(f"{key}="):
+                    return line.split("=", 1)[1].strip()
     except Exception:
         pass
     return default
@@ -78,3 +79,23 @@ HOP2_ACC_BONUS = {
 # ── CEX 资金流拟合与 Watchdog 熔断 (SSOT 规范) ──
 CEX_FLOW_ENABLED   = True
 CEX_FLOW_MAX_HOURS = 24.0
+
+# ── Phase 4 (P2): 回撤门禁 v2、微仓占比准入与 token_history_v2 读取开关 ──
+def _read_bool(key: str, default: bool) -> bool:
+    raw = os.environ.get(key)
+    if raw is None or not str(raw).strip():
+        raw = _read_env(key, "true" if default else "false")
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+DRAWDOWN_GATE_V2_ENABLED: bool = _read_bool("DRAWDOWN_GATE_V2_ENABLED", True)
+LOW_ACC_STAKE_GATE_ENABLED: bool = _read_bool("LOW_ACC_STAKE_GATE_ENABLED", True)
+TOKEN_HISTORY_V2_READ_ENABLED: bool = _read_bool("TOKEN_HISTORY_V2_READ_ENABLED", True)
+
+V2_R7_BREAKDOWN_PCT: float = float(_read_env("V2_R7_BREAKDOWN_PCT", "-15.0"))
+V2_DD30_BREAKDOWN_PCT: float = float(_read_env("V2_DD30_BREAKDOWN_PCT", "-30.0"))
+V2_DD30_WARN_PCT: float = float(_read_env("V2_DD30_WARN_PCT", "-20.0"))
+V2_DD30_SEVERE_PCT: float = float(_read_env("V2_DD30_SEVERE_PCT", "-50.0"))
+V2_R24_CRASH_PCT: float = float(_read_env("V2_R24_CRASH_PCT", "-20.0"))
+V2_CEX_QTY_INFLOW_USD: float = float(_read_env("V2_CEX_QTY_INFLOW_USD", "1000000.0"))
+V2_MICRO_ACC_VETO_PCT: float = float(_read_env("V2_MICRO_ACC_VETO_PCT", "1.0"))
+V2_LOW_ACC_CAP_PCT: float = float(_read_env("V2_LOW_ACC_CAP_PCT", "2.5"))

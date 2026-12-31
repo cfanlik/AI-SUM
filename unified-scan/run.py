@@ -105,7 +105,7 @@ def _analyze_token(conn, token: dict, online: bool = True) -> UnifiedResult | No
 
     # 8. 综合裁决
     token_info = {**token, "snap_count": len(snap_times)}
-    result = evaluate(diamond, a2, a3, cex, profiler, drift, concentration, market, token_info)
+    result = evaluate(diamond, a2, a3, cex, profiler, drift, concentration, market, token_info, acc_hold_pct=acc_hold_pct)
     result.acc_hold_pct = acc_hold_pct
 
     return result
