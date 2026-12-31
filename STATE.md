@@ -28,3 +28,9 @@
 - **物理键防串币与只读拆分 (`defillama_resonator.py`, `history_report.py`, `gecko_price_resolver.py`)**: `defillama_resonator` 拆 `_open_src_ro`/`_open_sum_rw`、按物理键更新且去 `stage` emoji；`find_first_signal` 与 `resolve_archived_entry_from_history` 消除裸 `token_symbol` 串币。
 - **既有持仓结构表接电 (`history_report.py`, `signal_validation/run_holder_structure_sync.py`, `run_pipeline.py`)**: `token_history` 增 `acc_count_full`/`acc_hold_pct_full`/`reclassified_acc_cnt`；`OPTIONAL_STEPS` 挂 `holder-structure-sync`（三层 CEX 分类，默认写入独立 `data/holder-structure.db`）。
 - **CI 收口 (`tests/test_contract_invariants.py`, `tests/test_cex_flow_meta_convergence.py`, `.github/workflows/ci-gate.yml`)**: 新增 7 条通用契约不变量与离线 CEX 夹具测试并纳入 CI。
+
+## 6. 2026-12-31 `P2`（`Phase 4` `high` 风险 PR 分支 `feat/p2-phase4-drawdown-gate-v2`，待人工 Merged）
+- **回撤门禁 v2 切换 (`meta-verdict/config.py`, `asof_price_metrics.py`, `arbitrator.py`, `price_fit_radar.py`, `run.py`, `report_generator.py`)**: 支持 `DRAWDOWN_GATE_V2_ENABLED`（默认 `true`，可 `.env` 设 `false` 秒级回退）、`LOW_ACC_STAKE_GATE_ENABLED`、`TOKEN_HISTORY_V2_READ_ENABLED`；以 `r7<=-15% / dd30<=-30% / r24<=-20% / CEX币量流入 / 高换手破位` 单一真源替代远古累计维度 A/D/E 与 `Gate 0.5`（单次扣分 `2.50~4.00`，无双重 `-1.20`），修复 `OVERHEATING` 降级 `L2-Bet` 及首屏 `30dDD` 展示；`get_prev_consec_acc` 支持 `before_scan_time` 防穿越。
+- **微仓占比准入 (`unified-scan/config.py`, `verdict_engine.py`, `run.py`, `meta-verdict/collector.py`)**: `unified-scan` 新增 `G4`（`acc_hold_pct < 2.5%` 禁保送 `DIAMOND`）；`arbitrator` 分两档（`<1.0%` 抑制 `ACC->NEUTRAL/WATCH`，`[1.0%, 2.5%)` 折价 `0.80` 封顶 `L2-Bet`）。
+- **`token_history_v2` 复合键双写 (`meta-verdict/history_report.py`, `gecko_price_resolver.py`, `asof_price_metrics.py`)**: 保留旧表 `40,084` 行零破坏，新建 `UNIQUE(chain, token_address, computed_date)` 复合键表与 3 索引并无损回填，跨链同址/重名不再互相覆盖。
+- **样本门禁**: `INSUFFICIENT_FORWARD_SAMPLE`（双轨 `6` 批 / `2.32d < 14.0d`），建议观察期满后再点击 Merged；回测脚本 `scripts/audit_p2_phase4_backtest.py`；双模式离线 CI `43/43 OK` + `opus 3/3 OK`。

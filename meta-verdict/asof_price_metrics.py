@@ -258,60 +258,258 @@ def evaluate_drawdown_gate_v2(
     metrics_dict: dict[str, Any] | None,
     *,
     cex_qty_net_flow_usd: float | None = None,
+    cex_val_net_flow_usd: float | None = None,
     vl_ratio: float = 0.0,
     cum_ret: float | None = None,
     acc_hold_pct: float | None = None,
+    is_dup_sym: bool = False,
+    as_of_ts: str | None = None,
+    r7_breakdown_pct: float = -15.0,
+    dd30_breakdown_pct: float = -30.0,
+    dd30_warn_pct: float = -20.0,
+    r24_crash_pct: float = -20.0,
+    cex_qty_inflow_usd: float = 1_000_000.0,
+    micro_acc_veto_pct: float = 1.0,
+    low_acc_cap_pct: float = 2.5,
 ) -> dict[str, Any]:
     """
-    单一纯函数影子回撤门禁评估器（零硬编码币名，绝不写回旧列）。
-    返回: {"shadow_gate_status": ..., "shadow_verdict_v2": ..., "shadow_atoms": [...]}
+    单一真源回撤门禁 v2 评估器（零硬编码币名）。
+    同时兼容 P0/P1 影子列读取与 P2 正式门禁切换。
     """
     m = metrics_dict or {}
+    r24 = m.get("ret_24h_asof")
     r7 = m.get("rolling_7d_ret_strict")
     dd30 = m.get("drawdown_30d_pct")
+    eff_as_of = as_of_ts or m.get("price_as_of_ts")
 
-    if r7 is None and dd30 is None:
+    # 微仓占比分档评估（acc_hold_pct 为 None 时严格标 NOT_EVALUATED）
+    stake_atoms: list[str] = []
+    if acc_hold_pct is None:
+        stake_tier = "NOT_EVALUATED"
+    else:
+        _ahp = float(acc_hold_pct)
+        if _ahp < micro_acc_veto_pct:
+            stake_tier = "MICRO_ACC_STAKE_VETO"
+            stake_atoms = ["LOW_ACC_STAKE", "MICRO_ACC_STAKE_VETO"]
+        elif _ahp < low_acc_cap_pct:
+            stake_tier = "LOW_ACC_STAKE_CAP"
+            stake_atoms = ["LOW_ACC_STAKE"]
+        else:
+            stake_tier = "PASS"
+
+    # CEX 流入判定：优先使用真实原生币量流，绝不被涨价漂移假充值触发；重名未映射禁判
+    hit_cex_inflow = False
+    cex_basis_used = "NOT_EVALUATED"
+    cex_actual_used: float | None = None
+    if not is_dup_sym:
+        if cex_qty_net_flow_usd is not None:
+            cex_basis_used = "QTY_DELTA_MIDPRICE"
+            cex_actual_used = float(cex_qty_net_flow_usd)
+            hit_cex_inflow = cex_actual_used >= cex_qty_inflow_usd
+        elif cex_val_net_flow_usd is not None:
+            cex_basis_used = "VALUATION_DIFF_PROXY"
+            cex_actual_used = float(cex_val_net_flow_usd)
+            hit_cex_inflow = cex_actual_used >= cex_qty_inflow_usd
+
+    if r7 is None and dd30 is None and r24 is None:
         return {
             "shadow_gate_status": "NOT_EVALUATED",
             "shadow_verdict_v2": "NOT_EVALUATED",
-            "shadow_atoms": ["MISSING_ASOF_WINDOW"],
+            "shadow_atoms": ["MISSING_ASOF_WINDOW"] + stake_atoms,
+            "is_breakdown": False,
+            "price_penalty": 0.0,
+            "price_drawdown_gate": "NOT_EVALUATED",
+            "gate_atoms_v2": [],
+            "reasons_v2": [],
+            "stake_tier": stake_tier,
         }
 
     atoms: list[str] = []
-    hit_r7 = r7 is not None and float(r7) <= -15.0
-    hit_dd30 = dd30 is not None and float(dd30) <= -30.0
-    hit_cex_qty = (
-        cex_qty_net_flow_usd is not None
-        and float(cex_qty_net_flow_usd) >= 1_000_000.0
-        and ((r7 is not None and float(r7) <= -8.0) or (dd30 is not None and float(dd30) <= -18.0))
+    gate_atoms_v2: list[dict[str, Any]] = []
+    reasons_v2: list[str] = []
+
+    hit_r7 = r7 is not None and float(r7) <= r7_breakdown_pct
+    hit_dd30 = dd30 is not None and float(dd30) <= dd30_breakdown_pct
+    hit_r24 = r24 is not None and float(r24) <= r24_crash_pct
+    weak_ctx = (r7 is not None and float(r7) <= -8.0) or (dd30 is not None and float(dd30) <= -18.0)
+    hit_cex_qty = hit_cex_inflow and weak_ctx
+    hit_vl_brk = float(vl_ratio or 0.0) > 12.0 and (
+        (r7 is not None and float(r7) <= -10.0) or (dd30 is not None and float(dd30) <= -20.0)
     )
 
-    if hit_r7:
-        atoms.append("ROLLING_7D_DROP")
-    if hit_dd30:
-        atoms.append("DRAWDOWN_30D_BREACH")
-    if hit_cex_qty:
-        atoms.append("CEX_QTY_INFLOW_PRESSURE")
+    is_breakdown = bool(hit_r7 or hit_dd30 or hit_r24 or hit_cex_qty or hit_vl_brk)
 
-    if hit_r7 or hit_dd30:
+    if is_breakdown:
+        candidates = [float(x) for x in (r7, dd30, r24) if x is not None]
+        worst = min(candidates) if candidates else -15.0
+        ratio = min(1.0, max(0.0, (abs(worst) - 15.0) / 35.0))
+        price_penalty = round(2.50 + 1.50 * ratio, 2)
+        pen_assigned = False
+
+        if hit_r7:
+            atoms.append("ROLLING_7D_DROP")
+            gate_atoms_v2.append({
+                "code": "ROLLING_7D_DROP",
+                "actual": round(float(r7), 2),
+                "threshold": r7_breakdown_pct,
+                "window": "7d_strict[144-192h]",
+                "as_of": eff_as_of,
+                "penalty": price_penalty if not pen_assigned else 0.0,
+            })
+            pen_assigned = True
+            reasons_v2.append(f"近7d严格滚动破位({float(r7):+.1f}%)")
+        if hit_dd30:
+            atoms.append("DRAWDOWN_30D_BREACH")
+            gate_atoms_v2.append({
+                "code": "DRAWDOWN_30D_BREACH",
+                "actual": round(float(dd30), 2),
+                "threshold": dd30_breakdown_pct,
+                "window": "30d_peak_dd[>=27d]",
+                "as_of": eff_as_of,
+                "penalty": price_penalty if not pen_assigned else 0.0,
+            })
+            pen_assigned = True
+            reasons_v2.append(f"30d滚动峰值回撤破位({float(dd30):+.1f}%)")
+        if hit_r24:
+            atoms.append("FLASH_24H_CRASH")
+            gate_atoms_v2.append({
+                "code": "FLASH_24H_CRASH",
+                "actual": round(float(r24), 2),
+                "threshold": r24_crash_pct,
+                "window": "24h_asof[18-30h]",
+                "as_of": eff_as_of,
+                "penalty": price_penalty if not pen_assigned else 0.0,
+            })
+            pen_assigned = True
+            reasons_v2.append(f"近24h闪崩({float(r24):+.1f}%)")
+        if hit_cex_qty and cex_actual_used is not None:
+            atoms.append("CEX_QTY_INFLOW_PRESSURE")
+            gate_atoms_v2.append({
+                "code": "CEX_QTY_INFLOW_PRESSURE",
+                "actual": round(cex_actual_used, 2),
+                "threshold": cex_qty_inflow_usd,
+                "window": "18-30h",
+                "as_of": eff_as_of,
+                "penalty": price_penalty if not pen_assigned else 0.0,
+                "basis": cex_basis_used,
+            })
+            pen_assigned = True
+            lbl = "CEX币量净流入" if cex_basis_used == "QTY_DELTA_MIDPRICE" else "CEX储备估值差净流入(代理)"
+            reasons_v2.append(f"{lbl}(+${cex_actual_used/1e6:.2f}M)")
+        if hit_vl_brk:
+            atoms.append("HIGH_TURNOVER_BREAKDOWN")
+            gate_atoms_v2.append({
+                "code": "HIGH_TURNOVER_BREAKDOWN",
+                "actual": round(float(vl_ratio), 2),
+                "threshold": 12.0,
+                "window": "24h",
+                "as_of": eff_as_of,
+                "penalty": price_penalty if not pen_assigned else 0.0,
+            })
+            pen_assigned = True
+            reasons_v2.append(f"高换手破位(V/L={float(vl_ratio):.1f}x)")
+
+        st = "BREAKDOWN_V2" if (hit_r7 or hit_dd30 or hit_r24 or hit_vl_brk) else "BREAKDOWN_CEX_QTY_V2"
         return {
-            "shadow_gate_status": "BREAKDOWN_V2",
+            "shadow_gate_status": st,
             "shadow_verdict_v2": "DIST",
             "shadow_atoms": atoms,
+            "is_breakdown": True,
+            "price_penalty": price_penalty,
+            "price_drawdown_gate": "BREAKDOWN_V2",
+            "gate_atoms_v2": gate_atoms_v2,
+            "reasons_v2": reasons_v2,
+            "stake_tier": stake_tier,
         }
 
-    if hit_cex_qty:
+    # 未破位：检查 30d 滚动回撤中度预警 (-30%, -20%]
+    if dd30 is not None and float(dd30) <= dd30_warn_pct:
+        price_penalty = 0.80
+        atoms.append("MODERATE_DD30_WARN")
+        gate_atoms_v2.append({
+            "code": "MODERATE_DD30_WARN",
+            "actual": round(float(dd30), 2),
+            "threshold": dd30_warn_pct,
+            "window": "30d_peak_dd[>=27d]",
+            "as_of": eff_as_of,
+            "penalty": price_penalty,
+        })
+        reasons_v2.append(f"30d滚动峰值回撤偏弱({float(dd30):+.1f}%)")
         return {
-            "shadow_gate_status": "BREAKDOWN_CEX_QTY_V2",
-            "shadow_verdict_v2": "DIST",
-            "shadow_atoms": atoms,
+            "shadow_gate_status": "PASS",
+            "shadow_verdict_v2": "PASS",
+            "shadow_atoms": atoms + stake_atoms,
+            "is_breakdown": False,
+            "price_penalty": price_penalty,
+            "price_drawdown_gate": "WARN_DD30_20",
+            "gate_atoms_v2": gate_atoms_v2,
+            "reasons_v2": reasons_v2,
+            "stake_tier": stake_tier,
         }
 
-    # r7 平稳或上涨 且 dd30 未破 -30%（不受远古 cum_ret 干扰）
-    if acc_hold_pct is not None and float(acc_hold_pct) < 5.0:
-        atoms.append("LOW_ACC_STAKE")
     return {
         "shadow_gate_status": "PASS",
         "shadow_verdict_v2": "PASS",
-        "shadow_atoms": atoms,
+        "shadow_atoms": atoms + stake_atoms,
+        "is_breakdown": False,
+        "price_penalty": 0.0,
+        "price_drawdown_gate": "PASS",
+        "gate_atoms_v2": gate_atoms_v2,
+        "reasons_v2": reasons_v2,
+        "stake_tier": stake_tier,
     }
+
+
+def fetch_latest_token_history_row(
+    conn: sqlite3.Connection | None,
+    chain: str,
+    token_address: str,
+    select_cols: str = "price_now_ret, retention_7d, resilience_index, signal_first_seen, rolling_7d_ret, computed_date",
+    prefer_v2: bool | None = None,
+) -> sqlite3.Row | tuple | None:
+    """
+    物理复合键优先读取 token_history_v2（若启用且表存在），未命中回退 token_history。
+    当 chain 非空时禁止匹配其他非空链，仅允许同链或历史 chain='' 归档行。
+    """
+    if conn is None or not token_address:
+        return None
+    if prefer_v2 is None:
+        try:
+            import config as _cfg
+            prefer_v2 = bool(getattr(_cfg, "TOKEN_HISTORY_V2_READ_ENABLED", True))
+        except Exception:
+            prefer_v2 = True
+
+    ch_norm = str(chain or "").strip().lower()
+    addr_norm = str(token_address or "").strip().lower()
+    tables_to_try = ("token_history_v2", "token_history") if prefer_v2 else ("token_history",)
+
+    for tbl in tables_to_try:
+        try:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            if not exists:
+                continue
+            if ch_norm:
+                row = conn.execute(
+                    f"""SELECT {select_cols} FROM {tbl}
+                        WHERE LOWER(token_address) = ?
+                          AND (LOWER(COALESCE(chain, '')) = ? OR COALESCE(chain, '') = '')
+                        ORDER BY (LOWER(COALESCE(chain, '')) = ?) DESC, computed_date DESC
+                        LIMIT 1""",
+                    (addr_norm, ch_norm, ch_norm),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"""SELECT {select_cols} FROM {tbl}
+                        WHERE LOWER(token_address) = ?
+                        ORDER BY (COALESCE(chain, '') != '') DESC, computed_date DESC
+                        LIMIT 1""",
+                    (addr_norm,),
+                ).fetchone()
+            if row is not None:
+                return row
+        except Exception:
+            continue
+    return None

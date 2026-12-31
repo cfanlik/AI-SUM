@@ -1086,6 +1086,115 @@ def ensure_token_history_table(sumdb):
     sumdb.commit()
 
 
+def ensure_token_history_v2_table(sumdb):
+    """P2: 创建物理复合键 UNIQUE(chain, token_address, computed_date) 的 token_history_v2 表与索引（零触碰旧表）。"""
+    sumdb.execute("""
+        CREATE TABLE IF NOT EXISTS token_history_v2 (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            computed_date   TEXT NOT NULL,
+            chain           TEXT NOT NULL DEFAULT '',
+            token_address   TEXT NOT NULL DEFAULT '',
+            token_symbol    TEXT,
+            signal_first_seen TEXT,
+            volume_24h      REAL DEFAULT 0,
+            reserve_usd     REAL DEFAULT 0,
+            buy_tx_pct      REAL DEFAULT 0,
+            turnover_ratio  REAL DEFAULT 0,
+            mdd             REAL,
+            signal_level    TEXT,
+            entry_price     REAL DEFAULT 0,
+            price_7d_ret    REAL,
+            price_14d_ret   REAL,
+            price_now_ret   REAL,
+            retention_7d    REAL,
+            retention_14d   REAL,
+            whale_entered   INTEGER DEFAULT 0,
+            whale_exited    INTEGER DEFAULT 0,
+            top10_pct       REAL,
+            top10_delta     REAL,
+            acc_count       INTEGER DEFAULT 0,
+            acc_count_full  INTEGER DEFAULT NULL,
+            acc_hold_pct_full REAL DEFAULT NULL,
+            reclassified_acc_cnt INTEGER DEFAULT NULL,
+            acc_delta       INTEGER DEFAULT 0,
+            score_slope     REAL,
+            score_sigma     REAL,
+            consec_acc      INTEGER DEFAULT 0,
+            retention_24h   REAL,
+            retention_72h   REAL,
+            top10_delta_24h REAL,
+            top10_delta_72h REAL,
+            pnl_ratio       REAL,
+            bs_ratio_24h    REAL,
+            whale_divergence INTEGER DEFAULT 0,
+            concentration   REAL,
+            macro_score     REAL,
+            micro_score     REAL,
+            rolling_7d_ret  REAL,
+            alpha_ret       REAL,
+            peak_return     REAL,
+            resilience_index REAL,
+            liq_source      TEXT,
+            liq_as_of       TEXT,
+            liq_status      TEXT,
+            batch_scan_time TEXT DEFAULT '',
+            UNIQUE(chain, token_address, computed_date)
+        )
+    """)
+    sumdb.execute("CREATE INDEX IF NOT EXISTS idx_thv2_phys_date ON token_history_v2(LOWER(chain), LOWER(token_address), computed_date DESC)")
+    sumdb.execute("CREATE INDEX IF NOT EXISTS idx_thv2_addr_date ON token_history_v2(LOWER(token_address), computed_date DESC)")
+    sumdb.execute("CREATE INDEX IF NOT EXISTS idx_thv2_date ON token_history_v2(computed_date DESC)")
+    sumdb.commit()
+
+
+def backfill_token_history_v2_if_empty(sumdb, addr_chain_map=None, multi_chain_addrs=None) -> int:
+    """仅当 token_history_v2 为空且旧 token_history 有数据时，幂等无损迁入历史行（绝不删改旧表）。"""
+    addr_chain_map = addr_chain_map or {}
+    multi_chain_addrs = multi_chain_addrs or set()
+    try:
+        v2_cnt = sumdb.execute("SELECT COUNT(*) FROM token_history_v2").fetchone()[0]
+        if v2_cnt and int(v2_cnt) > 0:
+            return 0
+        old_exists = sumdb.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='token_history'"
+        ).fetchone()
+        if not old_exists:
+            return 0
+        old_cols = {r[1] for r in sumdb.execute("PRAGMA table_info(token_history)").fetchall()}
+        v2_cols = {r[1] for r in sumdb.execute("PRAGMA table_info(token_history_v2)").fetchall()}
+        common_cols = [c for c in v2_cols if c in old_cols and c != "id"]
+        if not common_cols or "chain" not in common_cols or "token_address" not in common_cols or "computed_date" not in common_cols:
+            return 0
+        col_list = ", ".join(common_cols)
+        rows = sumdb.execute(f"SELECT {col_list} FROM token_history").fetchall()
+        if not rows:
+            return 0
+        ch_idx = common_cols.index("chain")
+        addr_idx = common_cols.index("token_address")
+        placeholders = ", ".join("?" for _ in common_cols)
+        to_ins = []
+        for r in rows:
+            vals = list(r)
+            raw_ch = str(vals[ch_idx] or "").strip().lower()
+            raw_addr = str(vals[addr_idx] or "").strip().lower()
+            if raw_ch:
+                vals[ch_idx] = raw_ch
+            elif raw_addr and raw_addr not in multi_chain_addrs and raw_addr in addr_chain_map:
+                vals[ch_idx] = addr_chain_map[raw_addr]
+            else:
+                vals[ch_idx] = ""
+            vals[addr_idx] = raw_addr
+            to_ins.append(tuple(vals))
+        sumdb.executemany(
+            f"INSERT OR IGNORE INTO token_history_v2 ({col_list}) VALUES ({placeholders})",
+            to_ins,
+        )
+        sumdb.commit()
+        return len(to_ins)
+    except Exception:
+        return 0
+
+
 def calc_pnl_ratio(sumdb, addr, chain: str = ""):
     """V5: 从近 48h (北京时间) cost_basis_snapshots 计算庄家浮盈率；死快照一律返回 None"""
     try:
@@ -1185,9 +1294,10 @@ def load_double_track_metrics(src, addresses=None):
     return result
 
 
-def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=None):
-    """将计算结果写入 token_history（V3: 增加流动性+MDD+meta补漏）"""
+def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=None, batch_scan_time: str = ""):
+    """将计算结果双写入 token_history（兼容）与 token_history_v2（物理复合键）。"""
     today = datetime.now().strftime("%Y-%m-%d")
+    ensure_token_history_v2_table(sumdb)
 
     # V3: 扩展字段（兼容旧表）
     for col, typedef in [("volume_24h", "REAL DEFAULT 0"), ("reserve_usd", "REAL DEFAULT 0"),
@@ -1306,6 +1416,7 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
     count = 0
     written_addrs = set()
     written_syms = set()
+    written_phys_v2 = set()
 
     # C2-1/R3: Build single-chain addr map & multi-chain collision guard set before UNIQUE(chain, addr, date) migration
     addr_chain_map = {}
@@ -1335,7 +1446,10 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
     except Exception:
         pass
 
-    def _insert(addr, sym, bt, mig, ts, liq, dt=None, chain=""):
+    # P2: 首次建表时若 token_history_v2 为空，无损回填旧历史行（保留 chain=''）
+    backfill_token_history_v2_if_empty(sumdb, addr_chain_map=addr_chain_map, multi_chain_addrs=multi_chain_addrs)
+
+    def _insert(addr, sym, bt, mig, ts, liq, dt=None, chain="", v2_only=False):
         nonlocal count
         try:
             _al = (addr or "").strip().lower()
@@ -1380,21 +1494,8 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                     "liq_status": "MISSING_MARKET_DATA",
                 }
 
-            sumdb.execute("""
-                INSERT OR REPLACE INTO token_history
-                (computed_date, token_address, token_symbol, signal_first_seen,
-                 signal_level, entry_price, price_7d_ret, price_14d_ret, price_now_ret,
-                 retention_7d, retention_14d, whale_entered, whale_exited,
-                 top10_pct, top10_delta, acc_count, acc_delta,
-                 score_slope, score_sigma, consec_acc,
-                 volume_24h, reserve_usd, buy_tx_pct, turnover_ratio, mdd,
-                 retention_24h, retention_72h, top10_delta_24h, top10_delta_72h,
-                 pnl_ratio, bs_ratio_24h, whale_divergence, concentration, macro_score, micro_score,
-                 rolling_7d_ret, alpha_ret, peak_return, resilience_index, chain,
-                 liq_source, liq_as_of, liq_status,
-                 acc_count_full, acc_hold_pct_full, reclassified_acc_cnt)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """, (
+            _phys_chain = (chain or (addr_chain_map.get(_al, "") if _al not in multi_chain_addrs else "")).strip().lower()
+            _row_vals = (
                 today, addr, sym, bt.get("date") if bt else None,
                 bt.get("signal", "NONE") if bt else "NONE",
                 bt.get("entry", 0) if bt else 0,
@@ -1411,7 +1512,7 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                 bt.get("mdd") if bt else None,
                 mig.get("retention_24h"), mig.get("retention_72h"),
                 mig.get("top10_delta_24h"), mig.get("top10_delta_72h"),
-                calc_pnl_ratio(sumdb, addr),
+                calc_pnl_ratio(sumdb, addr, chain=_phys_chain),
                 eff_liq.get("bs_ratio"),
                 evaluate_whale_divergence(eff_liq.get("price_chg"), mig.get("top10_delta_24h")),
                 dt.get("concentration") if dt else None,
@@ -1428,10 +1529,48 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
                 mig.get("acc_count_full") if mig else None,
                 mig.get("acc_hold_pct_full") if mig else None,
                 mig.get("reclassified_acc_cnt") if mig else None,
-            ))
-            count += 1
-            written_addrs.add(addr)
-            written_syms.add(sym)
+            )
+            if not v2_only:
+                sumdb.execute("""
+                    INSERT OR REPLACE INTO token_history
+                    (computed_date, token_address, token_symbol, signal_first_seen,
+                     signal_level, entry_price, price_7d_ret, price_14d_ret, price_now_ret,
+                     retention_7d, retention_14d, whale_entered, whale_exited,
+                     top10_pct, top10_delta, acc_count, acc_delta,
+                     score_slope, score_sigma, consec_acc,
+                     volume_24h, reserve_usd, buy_tx_pct, turnover_ratio, mdd,
+                     retention_24h, retention_72h, top10_delta_24h, top10_delta_72h,
+                     pnl_ratio, bs_ratio_24h, whale_divergence, concentration, macro_score, micro_score,
+                     rolling_7d_ret, alpha_ret, peak_return, resilience_index, chain,
+                     liq_source, liq_as_of, liq_status,
+                     acc_count_full, acc_hold_pct_full, reclassified_acc_cnt)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, _row_vals)
+                count += 1
+                written_addrs.add(addr)
+                written_syms.add(sym)
+
+            # P2: 物理复合键双写 token_history_v2（保留跨链同址/重名全部记录）
+            _v2_vals = list(_row_vals)
+            _v2_vals[1] = _al
+            _v2_vals[39] = _phys_chain
+            _v2_vals.append(batch_scan_time or today)
+            sumdb.execute("""
+                INSERT OR REPLACE INTO token_history_v2
+                (computed_date, token_address, token_symbol, signal_first_seen,
+                 signal_level, entry_price, price_7d_ret, price_14d_ret, price_now_ret,
+                 retention_7d, retention_14d, whale_entered, whale_exited,
+                 top10_pct, top10_delta, acc_count, acc_delta,
+                 score_slope, score_sigma, consec_acc,
+                 volume_24h, reserve_usd, buy_tx_pct, turnover_ratio, mdd,
+                 retention_24h, retention_72h, top10_delta_24h, top10_delta_72h,
+                 pnl_ratio, bs_ratio_24h, whale_divergence, concentration, macro_score, micro_score,
+                 rolling_7d_ret, alpha_ret, peak_return, resilience_index, chain,
+                 liq_source, liq_as_of, liq_status,
+                 acc_count_full, acc_hold_pct_full, reclassified_acc_cnt, batch_scan_time)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, tuple(_v2_vals))
+            written_phys_v2.add((_phys_chain, _al))
         except Exception:
             pass
 
@@ -1446,16 +1585,21 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
             _mig_hit = mig_map.get(addr, {})
         _insert(addr, sym, bt, _mig_hit, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, bt.get("chain", ""))
 
-    # 2. 写入有迁移数据但无回测数据的代币
+    # 2. 写入有迁移数据但无回测数据的代币（v2 按物理键防跨链同址吞行）
     for mig in mig_data:
         addr = mig.get("addr", "")
-        if addr in written_addrs or not mig.get("symbol"):
+        if not mig.get("symbol"):
             continue
         sym = mig["symbol"]
+        ch_m = str(mig.get("chain") or "").strip().lower()
         dt = dt_map.get(addr.lower()) if (dt_map and addr) else None
-        _insert(addr, sym, None, mig, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, mig.get("chain", ""))
+        if addr in written_addrs:
+            if (ch_m, addr.strip().lower()) not in written_phys_v2:
+                _insert(addr, sym, None, mig, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, ch_m, v2_only=True)
+            continue
+        _insert(addr, sym, None, mig, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, ch_m)
 
-    # V3: 3. meta_snapshots ACC/DIST 全量补漏
+    # V3: 3. meta_snapshots ACC/DIST 全量补漏（v2 按物理键保留重名/跨链全部记录）
     try:
         meta_rows = sumdb.execute(
             "SELECT token_symbol, token_address, chain FROM meta_snapshots "
@@ -1463,10 +1607,12 @@ def save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data=None, dt_map=
             "AND meta_verdict IN ('ACC','DIST')"
         ).fetchall()
         for r in meta_rows:
-            sym, addr, ch = r["token_symbol"], r["token_address"], (r["chain"] or "")
-            if sym in written_syms or addr in written_addrs:
-                continue
+            sym, addr, ch = r["token_symbol"], r["token_address"], str(r["chain"] or "").strip().lower()
             dt = dt_map.get(addr.lower()) if (dt_map and addr) else None
+            if sym in written_syms or addr in written_addrs:
+                if (ch, addr.strip().lower()) not in written_phys_v2:
+                    _insert(addr, sym, None, {}, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, ch, v2_only=True)
+                continue
             _insert(addr, sym, None, {}, ts_map.get(sym, {}), liq_map.get(sym, {}), dt, ch)
     except Exception:
         pass

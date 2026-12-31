@@ -7,6 +7,8 @@ import json
 import math
 from dataclasses import dataclass
 import sqlite3
+import config as _pfr_cfg
+from asof_price_metrics import fetch_latest_token_history_row
 
 @dataclass
 class FitCalibrationResult:
@@ -48,12 +50,9 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
         retention = getattr(token_data, "retention_ratio", 0.0) or 0.0
     if not retention and conn:
         try:
-            row_th = conn.execute(
-                "SELECT retention_7d FROM token_history "
-                "WHERE lower(token_address) = lower(?) AND (lower(chain) = lower(?) OR chain = '' OR chain IS NULL) "
-                "ORDER BY (chain != '') DESC, computed_date DESC LIMIT 1",
-                (res.token_address, getattr(res, "chain", "") or "")
-            ).fetchone()
+            row_th = fetch_latest_token_history_row(
+                conn, getattr(res, "chain", "") or "", res.token_address, "retention_7d"
+            )
             if row_th and row_th[0] is not None:
                 retention = round(float(row_th[0]), 2)
         except Exception:
@@ -66,12 +65,9 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
         price_ret = getattr(token_data, "price_now_ret", None)
     if price_ret is None and conn:
         try:
-            row_p = conn.execute(
-                "SELECT price_now_ret FROM token_history "
-                "WHERE lower(token_address) = lower(?) AND (lower(chain) = lower(?) OR chain = '' OR chain IS NULL) "
-                "ORDER BY (chain != '') DESC, computed_date DESC LIMIT 1",
-                (res.token_address, getattr(res, "chain", "") or "")
-            ).fetchone()
+            row_p = fetch_latest_token_history_row(
+                conn, getattr(res, "chain", "") or "", res.token_address, "price_now_ret"
+            )
             if row_p and row_p[0] is not None:
                 price_ret = round(float(row_p[0]), 2)
                 if getattr(res, "price_now_ret", None) is None:
@@ -81,7 +77,10 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
 
     # ── 门禁 0.5 [ALGO-01 前置熔断]: 二级市场价格破位 <= -15% 一票否决硬门禁 ──
     # 同步覆写 meta_verdict / confidence_tier / stage，彻底杜绝同批 L1/L2 与 DECAY_BREAKDOWN 精神分裂
-    if price_ret is not None and price_ret <= -15.0:
+    _v2_on = bool(getattr(_pfr_cfg, "DRAWDOWN_GATE_V2_ENABLED", False))
+    _stake_gate_on = bool(getattr(_pfr_cfg, "LOW_ACC_STAKE_GATE_ENABLED", True))
+    _stake_tier = getattr(res, "stake_tier", "NOT_EVALUATED")
+    if (not _v2_on) and price_ret is not None and price_ret <= -15.0:
         delta = -1.20
         status = "DECAY_BREAKDOWN"
         guide = f"价格下行破位({price_ret:.1f}%)，一票否决严禁介入"
@@ -119,6 +118,19 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
             retention_7d=retention,
             lifecycle_status=status,
             action_guide=guide
+        )
+
+    # P2 V2 破位优先保留 DECAY_BREAKDOWN（绝不被下方门禁 0 覆写为 DENIED，也不重复扣 -1.20）
+    if _v2_on and getattr(res, "lifecycle_status", "") == "DECAY_BREAKDOWN":
+        return FitCalibrationResult(
+            token_address=res.token_address,
+            calibrated_score=round(max(0.0, res.meta_score), 2),
+            fit_delta=0.0,
+            consec_acc=consec,
+            score_sigma=sigma,
+            retention_7d=retention,
+            lifecycle_status="DECAY_BREAKDOWN",
+            action_guide="一票否决阻断 / 严禁抄底"
         )
 
     # 门禁 0: 终审一票否决权高于历史吸筹动能 (非负截断)
@@ -161,15 +173,27 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
             action_guide="现货高位止盈 / 规避追高"
         )
     elif curr_status == "DECAY_BREAKDOWN":
+        _dec_delta = 0.0 if _v2_on else -1.20
         return FitCalibrationResult(
             token_address=res.token_address,
-            calibrated_score=round(max(0.0, res.meta_score - 1.20), 2),
-            fit_delta=-1.20,
+            calibrated_score=round(max(0.0, res.meta_score + _dec_delta), 2),
+            fit_delta=_dec_delta,
             consec_acc=consec,
             score_sigma=sigma,
             retention_7d=retention,
             lifecycle_status="DECAY_BREAKDOWN",
             action_guide="一票否决阻断 / 严禁抄底"
+        )
+    if _v2_on and _stake_gate_on and _stake_tier == "MICRO_ACC_STAKE_VETO":
+        return FitCalibrationResult(
+            token_address=res.token_address,
+            calibrated_score=round(max(0.0, res.meta_score), 2),
+            fit_delta=0.0,
+            consec_acc=consec,
+            score_sigma=sigma,
+            retention_7d=retention,
+            lifecycle_status="NORMAL",
+            action_guide="微仓分散吸筹(<1.0%)，仅观察不介入"
         )
 
     delta = 0.0
@@ -237,6 +261,16 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
         delta -= 0.80
         status = "OVERHEATING"
         guide = "高位动能衰竭，触发过热追高预警"
+        if getattr(res, "confidence_tier", "") in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
+            res.confidence_tier = "L2-Bet"
+
+    # P2 微仓占比封顶：禁止 consec_acc 把 LOW_ACC_STAKE_CAP 标的反向提拔为 ACCELERATING 或净加分
+    if _v2_on and _stake_gate_on and _stake_tier == "LOW_ACC_STAKE_CAP":
+        if delta > 0:
+            delta = 0.0
+        if status == "ACCELERATING":
+            status = "NORMAL"
+            guide = "吸筹持仓占比偏低(<2.5%)，禁止晋升加速/L1"
 
     final_score = round(max(0.0, res.meta_score + delta), 2)
     return FitCalibrationResult(

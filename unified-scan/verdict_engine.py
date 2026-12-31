@@ -74,6 +74,7 @@ def evaluate(
     concentration: dict,
     market: dict,
     token_info: dict,
+    acc_hold_pct: Optional[float] = None,
 ) -> UnifiedResult:
     """三维度评分 + 综合裁决。"""
     r = UnifiedResult(
@@ -85,6 +86,11 @@ def evaluate(
 
     # 填充指标快照
     r.acc_cnt = diamond.get("acc_count", 0)
+    _has_acc_hold_input = (acc_hold_pct is not None) or ("acc_hold_pct" in diamond)
+    if acc_hold_pct is not None:
+        r.acc_hold_pct = float(acc_hold_pct)
+    elif "acc_hold_pct" in diamond and diamond.get("acc_hold_pct") is not None:
+        r.acc_hold_pct = float(diamond.get("acc_hold_pct") or 0.0)
     r.dex_verified_pct = diamond.get("dex_verified_pct", 0)
     r.institutional_hold = diamond.get("institutional_hold", 0)
     r.hidden_whale_cnt = diamond.get("hidden_whale_count", 0)
@@ -229,7 +235,7 @@ def evaluate(
             return r
 
     # ── 综合裁决 ──
-    r.verdict = _determine_verdict(r, diamond)
+    r.verdict = _determine_verdict(r, diamond, has_acc_hold_input=_has_acc_hold_input)
 
     # G2 降级后处理
     if r.lp_usd > 0 and r.lp_usd < config.G2_LP_THIN_USD:
@@ -239,9 +245,20 @@ def evaluate(
     return r
 
 
-def _determine_verdict(r: UnifiedResult, diamond: dict) -> str:
+def _determine_verdict(r: UnifiedResult, diamond: dict, has_acc_hold_input: bool = False) -> str:
+    low_stake_capped = False
+    if has_acc_hold_input and getattr(config, "LOW_ACC_STAKE_GATE_ENABLED", True):
+        min_hold = float(getattr(config, "MIN_DIAMOND_ACC_HOLD_PCT", 2.5))
+        if r.acc_hold_pct < min_hold:
+            low_stake_capped = True
+            tag = f"G4(LOW_ACC_STAKE={r.acc_hold_pct:.2f}%<{min_hold:.1f}%)"
+            if tag not in r.triggered:
+                r.triggered.append(tag)
     if diamond.get("triggered") and getattr(r, "flow_coverage", 1.0) >= float(getattr(config, "MIN_FLOW_COVERAGE", 0.50)):
-        return "DIAMOND"
+        if not low_stake_capped:
+            return "DIAMOND"
+        # 微仓分散吸筹禁止保送 DIAMOND，封顶 MODERATE_ACC
+        return "MODERATE_ACC"
     # D3(被动漂移) + S1(极端集中度) 联合触发 → 庄控出货
     has_d3 = "D3" in r.signal_details
     has_s1 = "S1" in r.signal_details
@@ -254,6 +271,8 @@ def _determine_verdict(r: UnifiedResult, diamond: dict) -> str:
     if r.dist_score >= 50:
         return "SLOW_DISTRIBUTION"
     if r.acc_score >= 60:
+        if low_stake_capped:
+            return "MODERATE_ACC"
         return "STRONG_ACC"
     if r.acc_score >= 30:
         return "MODERATE_ACC"
