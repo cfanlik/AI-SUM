@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-audit_p2_phase4_backtest.py — Phase 4 (P2) 四批次无穿越新旧回测偏差与白盒审计脚本
+audit_p2_phase4_backtest.py — Phase 4 (P2/V2.1) 严格无穿越回放与新旧偏差白盒审计脚本
 
 强制只读（file:...?mode=ro + PRAGMA query_only=ON），绝不修改任何生产库。
 硬隔离 paper_mode=0 与 paper_mode=1，禁止混算。
@@ -17,22 +17,29 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parent.parent
 MV_DIR = str(ROOT / "meta-verdict")
 if MV_DIR not in sys.path:
     sys.path.insert(0, MV_DIR)
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import config  # noqa: E402
 import arbitrator as arb  # noqa: E402
 import price_fit_radar as pfr  # noqa: E402
+import trend_analyzer as ta  # noqa: E402
+import report_generator as rg  # noqa: E402
 from collector import TokenEngineData  # noqa: E402
 from asof_price_metrics import compute_asof_price_metrics  # noqa: E402
+from coverage_helper import compute_flow_coverage  # noqa: E402
 
 DEFAULT_BATCHES = [
-    "2026-12-27 19:20:43",
-    "2026-12-28 21:38:32",
     "2026-12-29 18:22:32",
     "2026-12-31 05:22:12",
+    "2026-12-31 19:38:17",
+    "2027-01-01 05:25:28",
 ]
 
 
@@ -44,49 +51,182 @@ def _ro_conn(path: str) -> sqlite3.Connection:
 
 
 def _load_cex_asof(src_c: sqlite3.Connection, as_of: str) -> tuple[str | None, dict[str, dict[str, Any]]]:
-    row = src_c.execute(
-        "SELECT MAX(batch_date) FROM cex_flow_snapshots WHERE batch_date <= ?",
-        (as_of,),
-    ).fetchone()
+    cols = {r[1] for r in src_c.execute("PRAGMA table_info(cex_flow_snapshots)").fetchall()}
+    has_created = "created_at" in cols
+    if has_created:
+        row = src_c.execute(
+            "SELECT batch_date FROM cex_flow_snapshots "
+            "WHERE COALESCE(NULLIF(created_at, ''), batch_date) <= ? "
+            "ORDER BY COALESCE(NULLIF(created_at, ''), batch_date) DESC, batch_date DESC LIMIT 1",
+            (as_of,),
+        ).fetchone()
+    else:
+        row = src_c.execute(
+            "SELECT MAX(batch_date) FROM cex_flow_snapshots WHERE batch_date <= ?",
+            (as_of,),
+        ).fetchone()
     bdate = row[0] if row and row[0] else None
     if not bdate:
         return None, {}
-    cols = {r[1] for r in src_c.execute("PRAGMA table_info(cex_flow_snapshots)").fetchall()}
-    opt = [c for c in ("qty_net_flow_usd", "valuation_drift_usd", "window_min_h", "window_max_h", "exchange_count", "flow_basis") if c in cols]
+    opt = [
+        c for c in (
+            "qty_net_flow_usd", "valuation_drift_usd",
+            "window_min_h", "window_max_h", "exchange_count", "flow_basis",
+        )
+        if c in cols
+    ]
     sel = "item_name, inflow_usd, outflow_usd, net_flow_usd, tx_count, ticket_avg_usd"
     if opt:
         sel += ", " + ", ".join(opt)
     tmap: dict[str, dict[str, Any]] = {}
-    for r in src_c.execute(f"SELECT {sel} FROM cex_flow_snapshots WHERE batch_date=? AND category='TOKEN'", (bdate,)).fetchall():
+    for r in src_c.execute(
+        f"SELECT {sel} FROM cex_flow_snapshots WHERE batch_date=? AND category='TOKEN'",
+        (bdate,),
+    ).fetchall():
         d = dict(r)
         if not d.get("flow_basis"):
-            d["flow_basis"] = "VALUATION_DIFF_PROXY"
+            d["flow_basis"] = (
+                "TX_OBSERVED"
+                if ((d.get("tx_count") or 0) > 0 or (d.get("ticket_avg_usd") or 0) > 0)
+                else "VALUATION_DIFF_PROXY"
+            )
         tmap[str(r["item_name"]).upper()] = d
     return bdate, tmap
+
+
+def _load_hist_map(sum_c: sqlite3.Connection, bts: str) -> dict[tuple[str, str], list[float]]:
+    hist_rows = sum_c.execute(
+        """SELECT chain, lower(token_address) AS addr, meta_score, scan_time
+           FROM meta_snapshots
+           WHERE scan_time < ?
+           ORDER BY scan_time DESC LIMIT 2000""",
+        (bts,),
+    ).fetchall()
+    hist_map: dict[tuple[str, str], list[float]] = {}
+    for hr in hist_rows:
+        k = (str(hr["chain"] or "").lower(), str(hr["addr"] or "").lower())
+        lst = hist_map.setdefault(k, [])
+        if len(lst) < 5 and hr["meta_score"] is not None:
+            lst.append(float(hr["meta_score"]))
+    return hist_map
+
+
+def _load_th_maps(sum_c: sqlite3.Connection, bts: str) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]], str]:
+    """严格优先 token_history_v2（带完整 batch_scan_time <= bts），无秒级时戳时显式标 LEGACY_DAILY_ONLY。"""
+    b_date_only = bts[:10]
+    has_v2 = sum_c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='token_history_v2'"
+    ).fetchone() is not None
+    tbl = "token_history_v2" if (has_v2 and getattr(config, "TOKEN_HISTORY_V2_READ_ENABLED", True)) else "token_history"
+    cols = {r[1] for r in sum_c.execute(f"PRAGMA table_info({tbl})").fetchall()}
+    has_bst = "batch_scan_time" in cols
+    th_map: dict[tuple[str, str], dict[str, Any]] = {}
+    th_addr_map: dict[str, dict[str, Any]] = {}
+    precision = "EXACT_BATCH_TS"
+    if has_bst:
+        rows = sum_c.execute(
+            f"SELECT chain, token_address, price_now_ret, retention_7d, resilience_index, "
+            f"rolling_7d_ret, signal_first_seen, computed_date, batch_scan_time "
+            f"FROM {tbl} "
+            f"WHERE (LENGTH(COALESCE(batch_scan_time, '')) > 10 AND batch_scan_time <= ?) "
+            f"   OR (LENGTH(COALESCE(batch_scan_time, '')) <= 10 AND computed_date <= ?) "
+            f"ORDER BY computed_date ASC, (LENGTH(COALESCE(batch_scan_time, '')) > 0) ASC, COALESCE(batch_scan_time, '') ASC",
+            (bts, b_date_only),
+        ).fetchall()
+        precision = "LEGACY_DAILY_ONLY"
+        for tr in rows:
+            d_tr = dict(tr)
+            if len(str(d_tr.get("batch_scan_time") or "")) > 10:
+                precision = "MIXED_WITH_BATCH_TS"
+            ak = str(tr["token_address"] or "").lower()
+            ck = str(tr["chain"] or "").lower()
+            if ck:
+                th_map[(ck, ak)] = d_tr
+            else:
+                th_addr_map[ak] = d_tr
+    else:
+        rows = sum_c.execute(
+            f"SELECT chain, token_address, price_now_ret, retention_7d, resilience_index, "
+            f"rolling_7d_ret, signal_first_seen, computed_date "
+            f"FROM {tbl} WHERE computed_date <= ? ORDER BY computed_date ASC",
+            (b_date_only,),
+        ).fetchall()
+        precision = "LEGACY_DAILY_ONLY"
+        for tr in rows:
+            d_tr = dict(tr)
+            ak = str(tr["token_address"] or "").lower()
+            ck = str(tr["chain"] or "").lower()
+            if ck:
+                th_map[(ck, ak)] = d_tr
+            else:
+                th_addr_map[ak] = d_tr
+    return th_map, th_addr_map, precision
+
+
+def _select_legacy_gecko_row(src_c: sqlite3.Connection, ch: str, addr: str, as_of: str) -> sqlite3.Row | None:
+    mkt_rows = src_c.execute(
+        "SELECT price_usd, reserve_usd, volume_24h, vl_ratio, market_cap_usd, fdv_usd "
+        "FROM gecko_market_data "
+        "WHERE chain=? AND token_address=? AND price_usd>0 AND scan_time<=? "
+        "ORDER BY scan_time DESC LIMIT 20",
+        (ch, addr, as_of),
+    ).fetchall()
+    if not mkt_rows:
+        mkt_rows = src_c.execute(
+            "SELECT price_usd, reserve_usd, volume_24h, vl_ratio, market_cap_usd, fdv_usd "
+            "FROM gecko_market_data "
+            "WHERE LOWER(chain)=? AND LOWER(token_address)=? AND price_usd>0 AND scan_time<=? "
+            "ORDER BY scan_time DESC LIMIT 20",
+            (ch.lower(), addr.lower(), as_of),
+        ).fetchall()
+    if not mkt_rows:
+        return None
+    for mr in mkt_rows:
+        r_usd = float(mr["reserve_usd"] or 0.0)
+        v_24h = float(mr["volume_24h"] or 0.0)
+        if r_usd > 5e7 and v_24h < max(5000.0, r_usd * 1e-4):
+            continue
+        if v_24h <= 0 and any(float(x["volume_24h"] or 0.0) > 0 for x in mkt_rows):
+            continue
+        return mr
+    return mkt_rows[0]
 
 
 def _build_token_data(
     row: sqlite3.Row,
     th_row: dict[str, Any] | None,
     uni_row: dict[str, Any] | None,
+    hop2_pct: float,
+    hist_seq: list[float],
     src_c: sqlite3.Connection,
+    bh_cols: set[str],
     as_of: str,
     asof_m: dict[str, Any],
+    *,
+    use_primary_pool_quote: bool = False,
+    recompute_single_snap_ahp: bool = False,
+    opus_row: dict[str, Any] | None = None,
+    cb_row: dict[str, Any] | None = None,
+    uni_full_row: dict[str, Any] | None = None,
 ) -> TokenEngineData:
     ch = str(row["chain"] or "")
     addr = str(row["token_address"] or "")
     sym = str(row["token_symbol"] or "?")
+    ms_keys = set(row.keys())
 
     p_ret = None
     ref_date = None
     ref_age = None
     ret7 = 0.0
     r7_legacy = None
+    resilience_idx = None
     if th_row:
         if th_row.get("price_now_ret") is not None:
             p_ret = round(float(th_row["price_now_ret"]), 2)
         if th_row.get("retention_7d") is not None:
             ret7 = round(float(th_row["retention_7d"]), 2)
+        if th_row.get("resilience_index") is not None:
+            resilience_idx = round(float(th_row["resilience_index"]), 2)
         if th_row.get("rolling_7d_ret") is not None:
             r7_legacy = round(float(th_row["rolling_7d_ret"]), 2)
         sfs = th_row.get("signal_first_seen")
@@ -98,20 +238,25 @@ def _build_token_data(
             except Exception:
                 ref_age = None
 
-    # 若 meta_snapshots 自身存有历史字段，优先对齐当时快照实值
-    ms_keys = set(row.keys())
     if "price_now_ret" in ms_keys and row["price_now_ret"] is not None:
         p_ret = round(float(row["price_now_ret"]), 2)
+    elif "price_now_ret" in ms_keys and row["price_now_ret"] is None:
+        p_ret = None
     if "price_ref_date" in ms_keys and row["price_ref_date"]:
         ref_date = str(row["price_ref_date"])[:10]
     if "price_ref_age_days" in ms_keys and row["price_ref_age_days"] is not None:
         ref_age = int(row["price_ref_age_days"])
+    if "rolling_7d_ret" in ms_keys and row["rolling_7d_ret"] is not None:
+        r7_legacy = round(float(row["rolling_7d_ret"]), 2)
+    if "resilience_index" in ms_keys and row["resilience_index"] is not None:
+        resilience_idx = round(float(row["resilience_index"]), 2)
 
     acc_hold_pct = None
-    if uni_row and uni_row.get("acc_hold_pct") is not None:
+    _has_first3 = bool(str(row["master_signal"] or "") or str(row["opus_verdict"] or "") or str(row["unified_signal"] or ""))
+    if _has_first3 and uni_row and uni_row.get("acc_hold_pct") is not None:
         acc_hold_pct = round(float(uni_row["acc_hold_pct"]), 4)
+
     acc_cnt_latest = 0
-    bh_cols = {r[1] for r in src_c.execute("PRAGMA table_info(bubblemap_holders)").fetchall()}
     s3 = " AND COALESCE(gecko_gate_reason, '') NOT LIKE '%s3_blocked=1%'" if "gecko_gate_reason" in bh_cols else ""
     mx_r = src_c.execute(
         f"SELECT MAX(snapshot_time) FROM bubblemap_holders WHERE chain=? AND token_address=? AND snapshot_time<=?{s3}",
@@ -126,43 +271,73 @@ def _build_token_data(
         ).fetchone()
         if ah:
             acc_cnt_latest = int(ah[0] or 0)
-            if acc_hold_pct is None and ah[1] is not None:
+            if (acc_hold_pct is None or (recompute_single_snap_ahp and acc_hold_pct == 0.0 and ah[1] is not None and float(ah[1]) > 0)) and ah[1] is not None:
                 acc_hold_pct = round(float(ah[1]), 4)
 
-    # 从 meta_snapshots 反推各引擎分项（精确还原当时输入状态）
-    m_sc = float(row["master_score"] or 0.0)
-    o_sc = float(row["opus_score"] or 0.0)
-    u_sc = float(row["unified_score"] or 0.0)
-    w_sc = float(row["whale_score"] or 0.0)
-    cb_sc = float(row["cb_score"] or 0.0)
-    h2_sc = float(row["hop2_score"] or 0.0)
-
+    # 精确还原引擎原始信号与分项
     m_sig = str(row["master_signal"] or "")
     u_sig = str(row["unified_signal"] or "")
     w_lvl = str(row["whale_level"] or "")
     o_ver = str(row["opus_verdict"] or "")
     cb_ver = str(row["cb_verdict"] or "")
+    o_sc = float(row["opus_score"] or 0.0)
 
-    # 精确还原 opus_acc_conf / opus_dist_conf（arbitrator.py:405-407 为 / 50.0）
-    o_acc_c = round(o_sc * 50.0, 2) if o_sc > 0 else 0.0
-    o_dist_c = round(abs(o_sc) * 50.0, 2) if o_sc < 0 else 0.0
+    if opus_row:
+        o_acc_c = float(opus_row.get("acc_confidence") or 0.0)
+        o_dist_c = float(opus_row.get("dist_confidence") or 0.0)
+    else:
+        o_acc_c = round(o_sc * 50.0, 2) if o_sc > 0 else 0.0
+        o_dist_c = round(abs(o_sc) * 50.0, 2) if o_sc < 0 else 0.0
 
-    # 精确还原 hop2_acc_pct（arbitrator.py:423-431 为 0.20/0.10/0.05 且 acc_count >= 30）
-    h2_pct = 0.25 if h2_sc >= 1.4 else (0.15 if h2_sc >= 0.9 else (0.08 if h2_sc >= 0.4 else 0.0))
-    if h2_sc > 0 and acc_cnt_latest < 30:
-        acc_cnt_latest = 30
+    # 从快照还原 fresh_* 与 low_cov
+    f_1_7 = int(row["fresh_1_7d_count"] or 0) if "fresh_1_7d_count" in ms_keys else 0
+    f_1 = int(row["fresh_1d_count"] or 0) if "fresh_1d_count" in ms_keys else 0
+    f_2 = int(row["fresh_2d_count"] or 0) if "fresh_2d_count" in ms_keys else 0
+    f_3 = int(row["fresh_3d_count"] or 0) if "fresh_3d_count" in ms_keys else 0
+    f_4_7 = int(row["fresh_4_7d_count"] or 0) if "fresh_4_7d_count" in ms_keys else 0
+    f_hp = float(row["fresh_1_7d_hold_pct"] or 0.0) if "fresh_1_7d_hold_pct" in ms_keys else 0.0
 
-    # 最新行情与 vl_ratio（严格 scan_time <= as_of）
-    g_last = src_c.execute(
-        "SELECT price_usd, reserve_usd, volume_24h, vl_ratio FROM gecko_market_data "
-        "WHERE LOWER(chain)=? AND LOWER(token_address)=? AND price_usd>0 AND scan_time<=? "
-        "ORDER BY scan_time DESC LIMIT 1",
-        (ch.lower(), addr.lower(), as_of),
-    ).fetchone()
-    px = float(asof_m.get("price_as_of") or (g_last["price_usd"] if g_last else 0.0) or 0.0)
-    res_usd = float(g_last["reserve_usd"] or 0.0) if g_last else 0.0
-    vol_24 = float(g_last["volume_24h"] or 0.0) if g_last else 0.0
-    vl = float(g_last["vl_ratio"] or 0.0) if g_last else 0.0
+    flow_cov = 1.0
+    if mx_r and mx_r[0] and "buy_amt_usd" in bh_cols:
+        h_cols = [c for c in ("is_cex", "is_dex", "is_contract", "is_supernode", "buy_amt_usd") if c in bh_cols]
+        h_rows = [
+            dict(hr) for hr in src_c.execute(
+                f"SELECT {', '.join(h_cols)} FROM bubblemap_holders WHERE chain=? AND token_address=? AND snapshot_time=?{s3}",
+                (ch, addr, mx_r[0]),
+            ).fetchall()
+        ]
+        flow_cov = compute_flow_coverage(h_rows)
+    low_cov = (
+        flow_cov < 0.50
+        or str(row["meta_verdict"] or "") == "INSUFFICIENT_FLOW_COVERAGE"
+        or str(row["lifecycle_status"] or "") == "INSUFFICIENT_FLOW_COVERAGE"
+    )
+    cov_gate = "INSUFFICIENT_FLOW_COVERAGE" if low_cov else "PASS"
+
+    # 若 hop2_tracking 无记录但线上快照有正 hop2_score，保留最小一致兜底
+    h2_sc = float(row["hop2_score"] or 0.0)
+    if hop2_pct <= 0.0 and h2_sc > 0:
+        hop2_pct = 0.25 if h2_sc >= 1.4 else (0.15 if h2_sc >= 0.9 else 0.08)
+
+    # 行情：旧基线 vs 主池唯一化
+    g_last = _select_legacy_gecko_row(src_c, ch, addr, as_of)
+    if use_primary_pool_quote and asof_m.get("price_as_of") is not None:
+        px = float(asof_m.get("price_as_of") or 0.0)
+        res_usd = float(asof_m.get("primary_reserve_usd") or 0.0)
+        vol_24 = float(asof_m.get("primary_volume_24h") or 0.0)
+        vl = float(asof_m.get("primary_vl_ratio") or 0.0)
+    else:
+        px = float((g_last["price_usd"] if g_last else 0.0) or asof_m.get("price_as_of") or 0.0)
+        res_usd = float(g_last["reserve_usd"] or 0.0) if g_last else 0.0
+        vol_24 = float(g_last["volume_24h"] or 0.0) if g_last else 0.0
+        vl = float(g_last["vl_ratio"] or 0.0) if g_last else 0.0
+
+    inst_hold = float(uni_full_row.get("institutional_hold") or 0.0) if uni_full_row else 0.0
+    cex_hold = float(uni_full_row.get("cex_hold_pct") or 0.0) if uni_full_row else 0.0
+    cex_delta = float(uni_full_row.get("cex_delta_pct") or 0.0) if uni_full_row else 0.0
+    cb_windfall = float(cb_row.get("windfall_pct") or 0.0) if cb_row else 0.0
+    cb_gecko = float(cb_row.get("gecko_price") or 0.0) if cb_row else 0.0
+    cb_vwap = float(cb_row.get("vwap") or 0.0) if cb_row else 0.0
 
     t = TokenEngineData(
         chain=ch,
@@ -175,6 +350,12 @@ def _build_token_data(
         unified_signal=u_sig,
         whale_level=w_lvl,
         cb_verdict=cb_ver,
+        cb_gecko_price=cb_gecko,
+        cb_vwap=cb_vwap,
+        cb_windfall_pct=cb_windfall,
+        cex_hold_pct=cex_hold,
+        cex_delta_pct=cex_delta,
+        institutional_hold=inst_hold,
         price_usd=px,
         reserve_usd=res_usd,
         volume_24h=vol_24,
@@ -184,42 +365,96 @@ def _build_token_data(
         price_ref_age_days=ref_age,
         rolling_7d_ret=r7_legacy,
         retention_7d=ret7,
+        resilience_index=resilience_idx,
         acc_count_latest=acc_cnt_latest,
         acc_hold_pct=acc_hold_pct,
-        series_std=float(row["score_sigma"] or 0.0) if "score_sigma" in ms_keys else 0.0,
-        flow_coverage=float(row["flow_coverage"]) if ("flow_coverage" in ms_keys and row["flow_coverage"] is not None) else 1.0,
-        coverage_gate=str(row["coverage_gate"] or "PASS") if "coverage_gate" in ms_keys else "PASS",
+        fresh_1_7d_count=f_1_7,
+        fresh_1d_count=f_1,
+        fresh_2d_count=f_2,
+        fresh_3d_count=f_3,
+        fresh_4_7d_count=f_4_7,
+        fresh_1_7d_hold_pct=f_hp,
+        hold_delta_72h_pct=float(row["hold_delta_72h_pct"]) if ("hold_delta_72h_pct" in ms_keys and row["hold_delta_72h_pct"] is not None) else None,
+        hist_scores=list(hist_seq),
+        series_std=round(float(np.std(hist_seq)), 2) if len(hist_seq) >= 2 else 0.0,
+        flow_coverage=flow_cov,
+        coverage_gate=cov_gate,
         price_as_of_ts=asof_m.get("price_as_of_ts"),
         ret_24h_asof=asof_m.get("ret_24h_asof"),
         rolling_7d_ret_strict=asof_m.get("rolling_7d_ret_strict"),
         drawdown_30d_pct=asof_m.get("drawdown_30d_pct"),
     )
-    t._hop2_pct_replay = h2_pct  # type: ignore[attr-defined]
-    t._orig_scores = (m_sc, o_sc, u_sc, w_sc, cb_sc, h2_sc)  # type: ignore[attr-defined]
+    # Stage B 扩展字段兼容注入（若当前代码版本支持）
+    for ext_k in ("avail_peak_dd_pct", "avail_span_days", "price_staleness", "price_completeness", "primary_pool"):
+        if hasattr(t, ext_k):
+            setattr(t, ext_k, asof_m.get(ext_k))
+    if hasattr(t, "asof_evaluated"):
+        t.asof_evaluated = True
+    t._hop2_pct_replay = hop2_pct  # type: ignore[attr-defined]
     return t
 
 
-def _run_one_mode(tokens: list[tuple[TokenEngineData, sqlite3.Row]], dup_syms: set[str], scan_time: str, v2_on: bool, sum_c: sqlite3.Connection | None = None) -> dict[tuple[str, str], dict[str, Any]]:
+def _run_one_mode(
+    tokens: list[tuple[TokenEngineData, sqlite3.Row]],
+    dup_syms: set[str],
+    scan_time: str,
+    v2_on: bool,
+    sum_c: sqlite3.Connection | None = None,
+    *,
+    render_md: bool = False,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], str]:
     old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
     old_stake = config.LOW_ACC_STAKE_GATE_ENABLED
     config.DRAWDOWN_GATE_V2_ENABLED = v2_on
     config.LOW_ACC_STAKE_GATE_ENABLED = True
     out: dict[tuple[str, str], dict[str, Any]] = {}
+    md_text = ""
     try:
+        all_r = []
+        tmap: dict[tuple[str, str], TokenEngineData] = {}
+        raw_map: dict[tuple[str, str], sqlite3.Row] = {}
         for t, raw_row in tokens:
             h2_pct = float(getattr(t, "_hop2_pct_replay", 0.0))
             r = arb.arbitrate(t, hop2_pct=h2_pct, conn=sum_c, scan_time=scan_time, dup_symbols=dup_syms)
-            # 校准时保留原始 retention_7d 与无未来函数特征
-            calib = pfr.calculate_fit_calibration(r, t, conn=None)
+            all_r.append(r)
+            k = (t.chain.lower(), t.token_address.lower())
+            tmap[k] = t
+            raw_map[k] = raw_row
+
+        # 与 run.py:126 严格一致：构造排除当前待写批次的临时视图，精确还原当轮入库前的趋势与 σ
+        trend = None
+        if sum_c is not None:
+            class _PreInsertConn:
+                def __init__(self, real_conn, cutoff_ts):
+                    self._c = real_conn
+                    self._cut = cutoff_ts
+                def execute(self, sql, params=()):
+                    if "FROM meta_snapshots" in sql and "scan_time <=" in sql:
+                        sql = sql.replace("scan_time <=", "scan_time <")
+                    return self._c.execute(sql, params)
+            trend = ta.analyze_trend(_PreInsertConn(sum_c, scan_time), all_r, scan_time)
+
+        for r in all_r:
+            k = (r.chain.lower(), r.token_address.lower())
+            t = tmap[k]
+            raw_row = raw_map[k]
+            # 与 run.py:143 一致
+            if getattr(r, "series_std", 0.0) >= 1.8 and r.confidence_tier in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
+                r.confidence_tier = "L2-Bet"
+            calib = pfr.calculate_fit_calibration(r, t, conn=sum_c)
             r.fit_score_delta = calib.fit_delta
             r.calibrated_score = calib.calibrated_score
-            if getattr(r, "coverage_gate", "PASS") != "INSUFFICIENT_FLOW_COVERAGE" or r.meta_verdict == "DIST":
+            if getattr(r, "coverage_gate", "PASS") == "INSUFFICIENT_FLOW_COVERAGE" and r.meta_verdict != "DIST":
+                r.lifecycle_status = "INSUFFICIENT_FLOW_COVERAGE"
+                r.fit_action_guide = "新入池流水覆盖不足(<50%)，仅作观察等待补齐基线"
+            else:
                 r.lifecycle_status = calib.lifecycle_status
                 r.fit_action_guide = calib.action_guide
                 if calib.lifecycle_status == "OVERHEATING" and r.confidence_tier in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
                     r.confidence_tier = "L2-Bet"
-            key = (t.chain.lower(), t.token_address.lower())
-            out[key] = {
+            r._calib_result = calib  # type: ignore[attr-defined]
+
+            out[k] = {
                 "chain": t.chain,
                 "token_address": t.token_address,
                 "symbol": t.token_symbol,
@@ -235,45 +470,90 @@ def _run_one_mode(tokens: list[tuple[TokenEngineData, sqlite3.Row]], dup_syms: s
                 "gate_source": r.gate_source,
                 "dump_reasons": r.dump_reasons,
                 "atoms": [a.get("code", "") for a in (r.gate_atoms or [])],
+                "gate_atoms": r.gate_atoms or [],
                 "price_now_ret": t.price_now_ret,
                 "price_ref_date": t.price_ref_date,
                 "price_ref_age_days": t.price_ref_age_days,
                 "ret_24h_asof": t.ret_24h_asof,
                 "rolling_7d_ret_strict": t.rolling_7d_ret_strict,
                 "drawdown_30d_pct": t.drawdown_30d_pct,
+                "avail_peak_dd_pct": getattr(t, "avail_peak_dd_pct", None),
+                "avail_span_days": getattr(t, "avail_span_days", None),
+                "price_staleness": getattr(t, "price_staleness", None),
+                "price_completeness": getattr(t, "price_completeness", None),
                 "acc_hold_pct": t.acc_hold_pct,
                 "cex_flow_status": r.cex_flow_status,
+                "cex_flow_desc": r.cex_flow_desc,
+                "cex_flow_disp": getattr(r, "cex_flow_disp", ""),
+                "series_trajectory": getattr(r, "series_trajectory", ""),
+                "series_desc": getattr(r, "series_desc", ""),
                 "orig_prod_verdict": str(raw_row["meta_verdict"] or ""),
+                "orig_prod_stage": str(raw_row["stage"] or ""),
+                "orig_prod_tier": str(raw_row["confidence_tier"] or ""),
                 "orig_prod_lifecycle": str(raw_row["lifecycle_status"] or ""),
+                "orig_prod_score": round(float(raw_row["meta_score"] or 0.0), 2),
+                "orig_prod_cal": round(float(raw_row["calibrated_score"] or 0.0), 2),
+                "fit_action_guide": r.fit_action_guide,
             }
+
+        if render_md:
+            acc_list = sorted([r for r in all_r if r.meta_verdict == "ACC" and float(getattr(r, "flow_coverage", 1.0)) >= 0.50], key=lambda x: x.meta_score, reverse=True)
+            dist_list = sorted([r for r in all_r if r.meta_verdict == "DIST"], key=lambda x: x.meta_score)
+            s8 = pfr.build_screen8_radar_data(all_r, conn=sum_c)
+            old_rep = rg.config.REPORT_DIR if hasattr(rg, "config") else None
+            # 临时输出至 /var/tmp/agy-sandbox/0101 避免写生产目录
+            tmp_dir = "/var/tmp/agy-sandbox/0101/replay_reports"
+            os.makedirs(tmp_dir, exist_ok=True)
+            old_env_rep = os.environ.get("META_REPORT_DIR")
+            os.environ["META_REPORT_DIR"] = tmp_dir
+            if hasattr(rg, "config"):
+                rg.config.REPORT_DIR = tmp_dir
+            try:
+                rep_out = rg.generate_report(
+                    acc_list, dist_list, len(all_r), scan_time,
+                    trend=trend, screen8_data=s8, all_arbitrated=all_r,
+                    output_dir=tmp_dir, write_files=True,
+                )
+                if isinstance(rep_out, str) and "\n" in rep_out:
+                    md_text = rep_out
+                elif isinstance(rep_out, str) and rep_out and os.path.exists(rep_out):
+                    md_text = Path(rep_out).read_text(encoding="utf-8")
+                else:
+                    mds = sorted(Path(tmp_dir).glob("*.md"))
+                    if mds:
+                        md_text = mds[-1].read_text(encoding="utf-8")
+            finally:
+                if hasattr(rg, "config") and old_rep is not None:
+                    rg.config.REPORT_DIR = old_rep
+                if old_env_rep is None:
+                    os.environ.pop("META_REPORT_DIR", None)
+                else:
+                    os.environ["META_REPORT_DIR"] = old_env_rep
     finally:
         config.DRAWDOWN_GATE_V2_ENABLED = old_v2
         config.LOW_ACC_STAKE_GATE_ENABLED = old_stake
-    return out
+    return out, md_text
 
 
 def _audit_reason(old_r: dict[str, Any], new_r: dict[str, Any]) -> str:
     notes = []
     if old_r["lifecycle_status"] == "DECAY_BREAKDOWN" and new_r["lifecycle_status"] != "DECAY_BREAKDOWN":
         notes.append(
-            f"释放远古累计锁死(旧cum={old_r['price_now_ret']}%@{old_r['price_ref_date']}/{old_r['price_ref_age_days']}d, "
-            f"近7d={new_r['rolling_7d_ret_strict']}%, 30d回撤={new_r['drawdown_30d_pct']}%)"
+            f"解除破位(旧atoms={old_r['atoms']}, r7={new_r['rolling_7d_ret_strict']}%, dd30={new_r['drawdown_30d_pct']}%)"
         )
     elif old_r["lifecycle_status"] != "DECAY_BREAKDOWN" and new_r["lifecycle_status"] == "DECAY_BREAKDOWN":
-        hit = [c for c in new_r["atoms"] if c in ("ROLLING_7D_DROP", "DRAWDOWN_30D_BREACH", "FLASH_24H_CRASH", "CEX_QTY_INFLOW_PRESSURE", "HIGH_TURNOVER_BREAKDOWN")]
-        notes.append(f"V2新拦截真实近期破位({'+'.join(hit)})")
-    if "LOW_ACC_STAKE_CAP" in new_r["atoms"]:
-        notes.append(f"微仓封顶L2(<2.5%, 实占={new_r['acc_hold_pct']}%)")
-    if "MICRO_ACC_STAKE_VETO" in new_r["atoms"]:
-        notes.append(f"粉尘微仓抑制ACC(<1.0%, 实占={new_r['acc_hold_pct']}%)")
-    if "MODERATE_DD30_WARN" in new_r["atoms"]:
-        notes.append(f"30d回撤中度折价({new_r['drawdown_30d_pct']}%)")
+        notes.append(f"新增破位({','.join(new_r['atoms'])})")
+    for tag in ("AVAIL_PEAK_DD_BREACH", "PENDING_PRICE_EVIDENCE", "QUOTE_STALE_24H", "CEX_SHORT_WINDOW_OBS", "CEX_UNMAPPED_PROXY_OBS", "LOW_ACC_STAKE_CAP", "MICRO_ACC_STAKE_VETO", "MODERATE_DD30_WARN"):
+        if tag in new_r["atoms"] and tag not in old_r["atoms"]:
+            notes.append(tag)
+    if old_r["lifecycle_status"] == "OVERHEATING" and new_r["lifecycle_status"] != "OVERHEATING":
+        notes.append(f"修正伪过热->{new_r['lifecycle_status']}")
     if not notes:
         if old_r["meta_verdict"] != new_r["meta_verdict"] or old_r["confidence_tier"] != new_r["confidence_tier"]:
-            notes.append(f"评分/门禁结构调整({old_r['meta_score']}->{new_r['meta_score']})")
+            notes.append(f"结构调整({old_r['meta_score']}->{new_r['meta_score']})")
         else:
-            notes.append("生命周期/标签微调")
-    return "；".join(notes)
+            notes.append("标签/数值微调")
+    return "; ".join(notes)
 
 
 def main() -> int:
@@ -281,66 +561,71 @@ def main() -> int:
     ap.add_argument("--sum-db", default="/opt/AI-SUM/select-sum.db")
     ap.add_argument("--src-db", default="/opt/select-coin/data/select.db")
     ap.add_argument("--ef-db", default="/opt/AI-SUM/data/execution-feedback.db")
-    ap.add_argument("--out-md", default="/var/tmp/agy-sandbox/1231/p2_backtest_report.md")
-    ap.add_argument("--out-json", default="/var/tmp/agy-sandbox/1231/p2_backtest_summary.json")
+    ap.add_argument("--batches", default=",".join(DEFAULT_BATCHES))
+    ap.add_argument("--verify-prod-batches", action="store_true")
+    ap.add_argument("--use-primary-pool-quote", action="store_true")
+    ap.add_argument("--recompute-single-snap-ahp", action="store_true")
+    ap.add_argument("--render-md", action="store_true")
+    ap.add_argument("--out-md", default="/var/tmp/agy-sandbox/0101/backtest_report.md")
+    ap.add_argument("--out-json", default="/var/tmp/agy-sandbox/0101/backtest_summary.json")
     args = ap.parse_args()
 
     sum_c = _ro_conn(args.sum_db)
     src_c = _ro_conn(args.src_db)
     ef_c = _ro_conn(args.ef_db) if os.path.exists(args.ef_db) else None
+    bh_cols = {r[1] for r in src_c.execute("PRAGMA table_info(bubblemap_holders)").fetchall()}
+    batches = [b.strip() for b in args.batches.split(",") if b.strip()]
 
-    # 核实双轨样本门禁
-    dt_row = sum_c.execute(
-        "SELECT COUNT(DISTINCT scan_time), MIN(scan_time), MAX(scan_time) "
-        "FROM meta_snapshots WHERE chain_flow_score IS NOT NULL"
-    ).fetchone()
-    dual_batches = int(dt_row[0] or 0)
-    dual_min, dual_max = dt_row[1], dt_row[2]
-    span_days = 0.0
-    if dual_min and dual_max:
-        span_days = round(
-            (datetime.strptime(dual_max[:19], "%Y-%m-%d %H:%M:%S") - datetime.strptime(dual_min[:19], "%Y-%m-%d %H:%M:%S")).total_seconds() / 86400.0,
-            2,
-        )
-    sample_gate = "INSUFFICIENT_FORWARD_SAMPLE" if span_days < 14.0 else "SUFFICIENT_SAMPLE"
-
-    # 预加载最新 unified_results <= 各批次的 acc_hold_pct（按批次查询）
     batch_summaries = []
     latest_reversals = []
-    latest_v1_map = {}
-    latest_v2_map = {}
-    latest_batch = DEFAULT_BATCHES[-1]
+    verify_results = {}
+    rendered_mds = {}
+    latest_batch = batches[-1]
 
-    for bts in DEFAULT_BATCHES:
-        rows = sum_c.execute("SELECT * FROM meta_snapshots WHERE scan_time=? ORDER BY chain, token_address", (bts,)).fetchall()
+    for bts in batches:
+        rows = sum_c.execute(
+            "SELECT * FROM meta_snapshots WHERE scan_time=? ORDER BY chain, token_address",
+            (bts,),
+        ).fetchall()
         if not rows:
             continue
-        b_date_only = bts[:10]
 
-        # 严格 as_of <= bts 取前一日/当日不晚于批次的 token_history（旧 T-1 对齐）
-        th_map: dict[tuple[str, str], dict[str, Any]] = {}
-        th_addr_map: dict[str, dict[str, Any]] = {}
-        for tr in sum_c.execute(
-            "SELECT chain, token_address, price_now_ret, retention_7d, rolling_7d_ret, signal_first_seen, computed_date "
-            "FROM token_history WHERE computed_date < ? ORDER BY computed_date ASC",
-            (b_date_only,),
+        th_map, th_addr_map, th_prec = _load_th_maps(sum_c, bts)
+        hist_map = _load_hist_map(sum_c, bts)
+
+        hop2_map: dict[tuple[str, str], float] = {}
+        for hr in sum_c.execute(
+            "SELECT chain, token_address, hop2_acc_pct FROM hop2_tracking WHERE scan_time=?",
+            (bts,),
         ).fetchall():
-            d_tr = dict(tr)
-            ak = str(tr["token_address"] or "").lower()
-            ck = str(tr["chain"] or "").lower()
-            if ck:
-                th_map[(ck, ak)] = d_tr
-            th_addr_map[ak] = d_tr
+            hop2_map[(str(hr["chain"] or "").lower(), str(hr["token_address"] or "").lower())] = float(hr["hop2_acc_pct"] or 0.0)
 
         uni_map: dict[tuple[str, str], dict[str, Any]] = {}
         for ur in sum_c.execute(
-            "SELECT chain, token_address, acc_hold_pct, scan_time FROM unified_results "
-            "WHERE REPLACE(SUBSTR(scan_time, 1, 19), 'T', ' ') <= ? AND acc_hold_pct IS NOT NULL ORDER BY scan_time ASC",
+            "SELECT chain, token_address, acc_hold_pct, institutional_hold, cex_hold_pct, cex_delta_pct, scan_time "
+            "FROM unified_results WHERE REPLACE(SUBSTR(scan_time, 1, 19), 'T', ' ') <= ? "
+            "ORDER BY scan_time ASC",
             (bts,),
         ).fetchall():
-            uni_map[(str(ur["chain"] or "").lower(), str(ur["token_address"] or "").lower())] = dict(ur)
+            k = (str(ur["chain"] or "").lower(), str(ur["token_address"] or "").lower())
+            uni_map[k] = dict(ur)
 
-        # CEX 严格 as_of 注入缓存
+        opus_map: dict[tuple[str, str], dict[str, Any]] = {}
+        for orow in sum_c.execute(
+            "SELECT chain, token_address, acc_confidence, dist_confidence, scan_time "
+            "FROM opus_snapshots WHERE scan_time <= ? ORDER BY scan_time ASC",
+            (bts,),
+        ).fetchall():
+            opus_map[(str(orow["chain"] or "").lower(), str(orow["token_address"] or "").lower())] = dict(orow)
+
+        cb_map: dict[tuple[str, str], dict[str, Any]] = {}
+        for crow in sum_c.execute(
+            "SELECT chain, token_address, gecko_price, vwap, windfall_pct, scan_time "
+            "FROM cost_basis_snapshots WHERE scan_time <= ? ORDER BY scan_time ASC",
+            (bts,),
+        ).fetchall():
+            cb_map[(str(crow["chain"] or "").lower(), str(crow["token_address"] or "").lower())] = dict(crow)
+
         cex_batch, cex_map = _load_cex_asof(src_c, bts)
         arb._cex_flow_cache = cex_map
         arb._cex_flow_cache_time = datetime.now().timestamp()
@@ -361,40 +646,63 @@ def main() -> int:
             ak = str(r["token_address"] or "").lower()
             th_r = th_map.get((ck, ak)) or th_addr_map.get(ak)
             uni_r = uni_map.get((ck, ak))
+            h2_pct = hop2_map.get((ck, ak), 0.0)
+            hist_seq = list(reversed(hist_map.get((ck, ak), [])))
             asof_m = compute_asof_price_metrics(src_c, str(r["chain"] or ""), str(r["token_address"] or ""), bts)
-            t = _build_token_data(r, th_r, uni_r, src_c, bts, asof_m)
+            t = _build_token_data(
+                r, th_r, uni_r, h2_pct, hist_seq, src_c, bh_cols, bts, asof_m,
+                use_primary_pool_quote=args.use_primary_pool_quote,
+                recompute_single_snap_ahp=args.recompute_single_snap_ahp,
+                opus_row=opus_map.get((ck, ak)),
+                cb_row=cb_map.get((ck, ak)),
+                uni_full_row=uni_r,
+            )
             tokens.append((t, r))
 
-        v1_res = _run_one_mode(tokens, dup_syms, bts, v2_on=False, sum_c=sum_c)
-        v2_res = _run_one_mode(tokens, dup_syms, bts, v2_on=True, sum_c=sum_c)
+        v1_res, _ = _run_one_mode(tokens, dup_syms, bts, v2_on=False, sum_c=sum_c, render_md=False)
+        v2_res, md_txt = _run_one_mode(tokens, dup_syms, bts, v2_on=True, sum_c=sum_c, render_md=args.render_md)
+        if args.render_md and md_txt:
+            rendered_mds[bts] = md_txt
+
+        if args.verify_prod_batches:
+            mismatches = []
+            for k, n in sorted(v2_res.items()):
+                diffs = {}
+                for f_sim, f_prod in (
+                    ("meta_score", "orig_prod_score"),
+                    ("calibrated_score", "orig_prod_cal"),
+                    ("meta_verdict", "orig_prod_verdict"),
+                    ("stage", "orig_prod_stage"),
+                    ("lifecycle_status", "orig_prod_lifecycle"),
+                    ("confidence_tier", "orig_prod_tier"),
+                ):
+                    if n[f_sim] != n[f_prod]:
+                        diffs[f_sim] = [n[f_prod], n[f_sim]]
+                if diffs:
+                    mismatches.append({
+                        "key": f"{n['chain']}:{n['token_address']}",
+                        "symbol": n["symbol"],
+                        "diffs": diffs,
+                        "atoms": n["atoms"],
+                        "r24": n["ret_24h_asof"],
+                        "r7": n["rolling_7d_ret_strict"],
+                        "dd30": n["drawdown_30d_pct"],
+                        "ahp": n["acc_hold_pct"],
+                    })
+            verify_results[bts] = {
+                "total": len(v2_res),
+                "exact_match": len(v2_res) - len(mismatches),
+                "mismatch_count": len(mismatches),
+                "cex_batch_asof": cex_batch,
+                "th_precision": th_prec,
+                "mismatches": mismatches[:30],
+            }
 
         v1_verd = Counter(x["meta_verdict"] for x in v1_res.values())
         v2_verd = Counter(x["meta_verdict"] for x in v2_res.values())
-        v1_brk = sum(1 for x in v1_res.values() if x["lifecycle_status"] == "DECAY_BREAKDOWN")
-        v2_brk = sum(1 for x in v2_res.values() if x["lifecycle_status"] == "DECAY_BREAKDOWN")
-
-        released = 0
-        newly_blocked = 0
-        micro_veto = 0
-        low_cap = 0
-        verdict_flipped = 0
-        false_cex_v2 = 0
         reversals_this = []
-
         for k in sorted(v1_res.keys()):
             o, n = v1_res[k], v2_res[k]
-            if o["lifecycle_status"] == "DECAY_BREAKDOWN" and n["lifecycle_status"] != "DECAY_BREAKDOWN":
-                released += 1
-            if o["lifecycle_status"] != "DECAY_BREAKDOWN" and n["lifecycle_status"] == "DECAY_BREAKDOWN":
-                newly_blocked += 1
-            if "MICRO_ACC_STAKE_VETO" in n["atoms"]:
-                micro_veto += 1
-            if "LOW_ACC_STAKE_CAP" in n["atoms"]:
-                low_cap += 1
-            if o["meta_verdict"] != n["meta_verdict"]:
-                verdict_flipped += 1
-            if ("CEX_QTY_INFLOW_PRESSURE" not in n["atoms"]) and any(w in (n["dump_reasons"] or "") for w in ("CEX充值", "充值抛压", "充值套现")):
-                false_cex_v2 += 1
             if (
                 o["meta_verdict"] != n["meta_verdict"]
                 or o["lifecycle_status"] != n["lifecycle_status"]
@@ -418,16 +726,19 @@ def main() -> int:
                     "r24": n["ret_24h_asof"],
                     "r7": n["rolling_7d_ret_strict"],
                     "dd30": n["drawdown_30d_pct"],
-                    "cum_ret": o["price_now_ret"],
-                    "ref_date": o["price_ref_date"],
-                    "ref_age": o["price_ref_age_days"],
+                    "avail_dd": n["avail_peak_dd_pct"],
+                    "avail_span": n["avail_span_days"],
+                    "completeness": n["price_completeness"],
+                    "staleness": n["price_staleness"],
                     "acc_hold_pct": n["acc_hold_pct"],
+                    "atoms": n["atoms"],
                     "audit_reason": _audit_reason(o, n),
                 })
 
         batch_summaries.append({
             "batch": bts,
             "cex_batch_asof": cex_batch,
+            "th_precision": th_prec,
             "total": len(rows),
             "v1_acc": v1_verd["ACC"],
             "v2_acc": v2_verd["ACC"],
@@ -435,120 +746,35 @@ def main() -> int:
             "v2_dist": v2_verd["DIST"],
             "v1_neutral": v1_verd["NEUTRAL"],
             "v2_neutral": v2_verd["NEUTRAL"],
-            "v1_decay_breakdown": v1_brk,
-            "v2_decay_breakdown": v2_brk,
-            "released_from_breakdown": released,
-            "newly_blocked_v2": newly_blocked,
-            "micro_veto_cnt": micro_veto,
-            "low_cap_cnt": low_cap,
-            "verdict_flipped": verdict_flipped,
+            "v1_decay_breakdown": sum(1 for x in v1_res.values() if x["lifecycle_status"] == "DECAY_BREAKDOWN"),
+            "v2_decay_breakdown": sum(1 for x in v2_res.values() if x["lifecycle_status"] == "DECAY_BREAKDOWN"),
+            "v2_overheating": sum(1 for x in v2_res.values() if x["lifecycle_status"] == "OVERHEATING"),
+            "v2_ultra_acc": sum(1 for x in v2_res.values() if x["lifecycle_status"] == "ULTRA_ACC"),
             "any_state_flipped": len(reversals_this),
-            "false_cex_v2_hits": false_cex_v2,
-            "v2_missed_crash_acc": sum(
-                1 for x in v2_res.values()
-                if x["meta_verdict"] == "ACC" and (
-                    (x["rolling_7d_ret_strict"] is not None and x["rolling_7d_ret_strict"] <= -15.0)
-                    or (x["drawdown_30d_pct"] is not None and x["drawdown_30d_pct"] <= -30.0)
-                )
-            ),
         })
         if bts == latest_batch:
             latest_reversals = reversals_this
-            latest_v1_map = v1_res
-            latest_v2_map = v2_res
 
-    # execution_feedback 硬隔离 pm=0 vs pm=1 统计（针对最新批逆转标的）
-    ef_stats = {"pm0": {"total": 0, "trades": 0, "win": 0, "loss": 0, "pnl_sum": 0.0, "matched_rev_events": 0, "matched_rev_trades": 0, "matched_rev_pnl": 0.0},
-                "pm1": {"total": 0, "trades": 0, "win": 0, "loss": 0, "pnl_sum": 0.0, "matched_rev_events": 0, "matched_rev_trades": 0, "matched_rev_pnl": 0.0}}
-    if ef_c is not None:
-        rev_keys = {r["phys_key"].lower() for r in latest_reversals}
-        for er in ef_c.execute(
-            "SELECT paper_mode, chain, token_address, trade_id, pnl_usd FROM execution_feedback"
-        ).fetchall():
-            pm_k = "pm0" if int(er["paper_mode"] or 0) == 0 else "pm1"
-            st = ef_stats[pm_k]
-            st["total"] += 1
-            pk = f"{str(er['chain'] or '').lower()}:{str(er['token_address'] or '').lower()}"
-            is_rev = pk in rev_keys
-            if is_rev:
-                st["matched_rev_events"] += 1
-            if er["trade_id"] is not None:
-                st["trades"] += 1
-                pnl = float(er["pnl_usd"] or 0.0)
-                st["pnl_sum"] = round(st["pnl_sum"] + pnl, 2)
-                if pnl > 0:
-                    st["win"] += 1
-                elif pnl < 0:
-                    st["loss"] += 1
-                if is_rev:
-                    st["matched_rev_trades"] += 1
-                    st["matched_rev_pnl"] = round(st["matched_rev_pnl"] + pnl, 2)
-
-    # 输出 JSON 与 Markdown
     summary = {
-        "sample_gate": sample_gate,
-        "dual_track_batches": dual_batches,
-        "dual_track_min": dual_min,
-        "dual_track_max": dual_max,
-        "dual_track_span_days": span_days,
         "batches": batch_summaries,
+        "verify_prod": verify_results,
         "latest_batch": latest_batch,
         "latest_reversals_count": len(latest_reversals),
-        "latest_v2_missed_crash_acc": batch_summaries[-1]["v2_missed_crash_acc"] if batch_summaries else 0,
-        "latest_false_cex_v2_hits": batch_summaries[-1]["false_cex_v2_hits"] if batch_summaries else 0,
-        "execution_feedback_isolated": ef_stats,
         "latest_reversals": latest_reversals,
     }
+    Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_json).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    md = [
-        f"# Phase 4 (P2) 四批次无穿越回测偏差与白盒审计报告",
-        "",
-        f"> **样本门禁状态**: `{sample_gate}`（双轨连续批次 `{dual_batches}`，覆盖 `{dual_min}` ~ `{dual_max}`，跨度 `{span_days}d` < `14.0d` 正式晋升下限）",
-        "",
-        "## 一、4 个时间有序批次新旧汇总对照表（V1=False vs V2=True）",
-        "",
-        "| 批次 (`scan_time`) | 总数 | `ACC` (V1→V2) | `DIST` (V1→V2) | `NEUTRAL` (V1→V2) | `DECAY_BREAKDOWN` (V1→V2) | 远古释放 | 近期新拦 | 微仓抑制(`<1%`) | 偏低封顶(`<2.5%`) | 近期暴跌漏放(`ACC`) | 假CEX文案 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
-    for b in batch_summaries:
-        md.append(
-            f"| `{b['batch']}` | {b['total']} | {b['v1_acc']}→{b['v2_acc']} | {b['v1_dist']}→{b['v2_dist']} | "
-            f"{b['v1_neutral']}→{b['v2_neutral']} | {b['v1_decay_breakdown']}→{b['v2_decay_breakdown']} | "
-            f"{b['released_from_breakdown']} | {b['newly_blocked_v2']} | {b['micro_veto_cnt']} | {b['low_cap_cnt']} | "
-            f"{b['v2_missed_crash_acc']} | {b['false_cex_v2_hits']} |"
-        )
-    md.extend([
-        "",
-        "## 二、`execution_feedback` 硬隔离对照表（`paper_mode=0` vs `paper_mode=1`）",
-        "",
-        "| 隔离池 | 总事件数 | 成交笔数 | 盈/亏笔数 | 累计 PnL (USD) | 命中逆转标的事件 | 命中逆转标的成交 | 逆转标的 PnL |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-        f"| `paper_mode=0` (实盘/主网仿真) | {ef_stats['pm0']['total']} | {ef_stats['pm0']['trades']} | {ef_stats['pm0']['win']}/{ef_stats['pm0']['loss']} | {ef_stats['pm0']['pnl_sum']:+.2f} | {ef_stats['pm0']['matched_rev_events']} | {ef_stats['pm0']['matched_rev_trades']} | {ef_stats['pm0']['matched_rev_pnl']:+.2f} |",
-        f"| `paper_mode=1` (Demo 兜底池，禁混算) | {ef_stats['pm1']['total']} | {ef_stats['pm1']['trades']} | {ef_stats['pm1']['win']}/{ef_stats['pm1']['loss']} | {ef_stats['pm1']['pnl_sum']:+.2f} | {ef_stats['pm1']['matched_rev_events']} | {ef_stats['pm1']['matched_rev_trades']} | {ef_stats['pm1']['matched_rev_pnl']:+.2f} |",
-        "",
-        f"## 三、最新批次 `{latest_batch}` 全量状态/裁决逆转白盒审计表（共 `{len(latest_reversals)}` 条）",
-        "",
-        "| 物理键 (`chain:addr`) | 代币 | 原输出 (`verdict/tier/lifecycle/score/cal`) | 新输出 (`verdict/tier/lifecycle/score/cal`) | `Δscore / Δcal` | `r24 / r7 / dd30` | 旧 `cum@ref/age` | `acc_hold_pct` | 逻辑自洽说明 |",
-        "| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |",
-    ])
-    for rv in latest_reversals:
-        old_s = f"{rv['old_verdict']}/{rv['old_tier']}/{rv['old_lifecycle']}/{rv['old_score']:.2f}/{rv['old_cal']:.2f}"
-        new_s = f"{rv['new_verdict']}/{rv['new_tier']}/{rv['new_lifecycle']}/{rv['new_score']:.2f}/{rv['new_cal']:.2f}"
-        d_s = f"{rv['delta_score']:+.2f} / {rv['delta_cal']:+.2f}"
-        r_s = f"{rv['r24'] if rv['r24'] is not None else 'N/A'} / {rv['r7'] if rv['r7'] is not None else 'N/A'} / {rv['dd30'] if rv['dd30'] is not None else 'N/A'}"
-        c_s = f"{rv['cum_ret'] if rv['cum_ret'] is not None else 'N/A'}@{rv['ref_date'] or 'N/A'}/{rv['ref_age'] if rv['ref_age'] is not None else 'N/A'}d"
-        ah_s = f"{rv['acc_hold_pct']:.2f}%" if rv["acc_hold_pct"] is not None else "N/A"
-        short_pk = rv["phys_key"][:20] + ".." if len(rv["phys_key"]) > 22 else rv["phys_key"]
-        md.append(f"| `{short_pk}` | `{rv['symbol']}` | `{old_s}` | `{new_s}` | {d_s} | {r_s} | {c_s} | {ah_s} | {rv['audit_reason']} |")
-
-    Path(args.out_md).write_text("\n".join(md) + "\n", encoding="utf-8")
-    sum_c.close()
-    src_c.close()
+    # 保存各批次 V2 快照供 Stage A/B 对比
     if ef_c is not None:
         ef_c.close()
-
-    print(json.dumps({k: v for k, v in summary.items() if k != "latest_reversals"}, ensure_ascii=False, indent=2))
+    sum_c.close()
+    src_c.close()
+    print(json.dumps({
+        "batches": batch_summaries,
+        "verify_prod": verify_results,
+        "latest_reversals_count": len(latest_reversals),
+    }, ensure_ascii=False, indent=2))
     return 0
 
 

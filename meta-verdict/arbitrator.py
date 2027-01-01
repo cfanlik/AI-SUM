@@ -72,6 +72,7 @@ class MetaResult:
     cex_flow_tx_cnt:    int   = 0               # 24h CEX 交易笔数
     cex_flow_status:    str   = "NEUTRAL"       # ULTRA_ACC / OUTFLOW_ACC / INFLOW_DUMP / NEUTRAL / SOURCE_STALE
     cex_flow_desc:      str   = ""              # 资金流文本摘要 (如 -$2.45M 净提现)
+    cex_flow_disp:      str   = ""              # Stage A 纯展示文本（币量流 · 估值漂移 · 真实窗口，严禁裸 |）
 
     # 5 轮时序拟合特征
     series_trajectory: str   = ""
@@ -267,6 +268,77 @@ def load_cex_flow_data(src_db_path: str = None) -> tuple[dict[str, dict], dict[s
     except Exception as e:
         logger.error("加载 CEX 资金流失败: %s", e)
         return {}, {}, "ERROR"
+
+
+_CROSS_CHAIN_POR_BASES = {
+    "XRP", "BTC", "WBTC", "BTCB", "ETH", "WETH", "SOL", "ADA", "DOGE",
+    "DOT", "ATOM", "FIL", "LTC", "BCH", "TRX", "TON", "SUI", "APT",
+    "NEAR", "AVAX", "LINK", "UNI",
+}
+_NATIVE_CHAINS = {
+    "ETH": {"eth", "ethereum"},
+    "WETH": {"eth", "ethereum"},
+    "SOL": {"sol", "solana"},
+    "BTC": {"btc", "bitcoin"},
+    "TRX": {"tron", "trx"},
+    "TON": {"ton"},
+    "SUI": {"sui"},
+    "APT": {"apt", "aptos"},
+    "AVAX": {"avax", "avalanche"},
+}
+
+
+def _fmt_cex_usd(val: float | None) -> str:
+    if val is None:
+        return "N/A"
+    v = float(val)
+    sign = "+" if v >= 0 else "-"
+    av = abs(v)
+    if av >= 1e6:
+        return f"{sign}${av/1e6:.2f}M"
+    if av >= 1e3:
+        return f"{sign}${av/1e3:.1f}K"
+    return f"{sign}${av:.0f}"
+
+
+def _build_cex_flow_disp(
+    *,
+    flow_info: dict | None,
+    flow_status: str,
+    net_usd: float,
+    qty_usd: float | None,
+    drift_usd: float | None,
+    win_min_h: float | None,
+    win_max_h: float | None,
+    is_dup_sym: bool,
+    sym: str,
+    chain: str,
+) -> str:
+    if not flow_info:
+        if flow_status == "SOURCE_STALE":
+            return "数据熔断"
+        return "NOT_EVALUATED (无CEX映射)"
+    if win_min_h is not None and win_max_h is not None:
+        win_str = f"{float(win_min_h):.1f}-{float(win_max_h):.1f}h"
+    elif win_min_h is not None:
+        win_str = f"{float(win_min_h):.1f}h"
+    else:
+        win_str = "窗未知"
+    flags = []
+    if win_min_h is not None and float(win_min_h) < 18.0:
+        flags.append("短窗回退")
+    su = (sym or "").upper()
+    ch = (chain or "").lower()
+    is_xchain = su in _CROSS_CHAIN_POR_BASES and ch not in _NATIVE_CHAINS.get(su, set())
+    if is_dup_sym:
+        flags.append("重名未映射")
+    if is_xchain or not is_dup_sym:
+        flags.append("Symbol代理")
+    flag_str = ("·" + "·".join(flags)) if flags else ""
+    if qty_usd is not None:
+        eff_drift = drift_usd if drift_usd is not None else (net_usd - float(qty_usd))
+        return f"币量流 {_fmt_cex_usd(qty_usd)} · 估值漂移 {_fmt_cex_usd(eff_drift)} ({win_str}{flag_str})"
+    return f"估值差代理 {_fmt_cex_usd(net_usd)} ({win_str}{flag_str})"
 
 
 def calculate_resilience_norm(raw_val: float | None) -> float | None:
@@ -537,6 +609,18 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
                 res.cex_flow_desc = f"{res.cex_flow_net_usd/1e6:+.2f}M ({_basis_zh})"
             else:
                 res.cex_flow_desc = f"{res.cex_flow_net_usd/1e3:+.0f}K ({_basis_zh})"
+        res.cex_flow_disp = _build_cex_flow_disp(
+            flow_info=flow_info,
+            flow_status=flow_status,
+            net_usd=res.cex_flow_net_usd,
+            qty_usd=res.cex_qty_net_flow_usd,
+            drift_usd=res.cex_val_drift_usd,
+            win_min_h=res.cex_window_min_h,
+            win_max_h=res.cex_window_max_h,
+            is_dup_sym=is_dup_sym,
+            sym=sym,
+            chain=t.chain,
+        )
     else:
         res.cex_flow_status = flow_status if flow_status in ("SOURCE_STALE", "DISABLED") else "NEUTRAL"
         if flow_status == "SOURCE_STALE":
@@ -545,6 +629,18 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         else:
             res.cex_flow_desc = "NOT_EVALUATED (无CEX映射)"
             res.cex_flow_basis = "SYMBOL_AGG_UNMAPPED" if is_dup_sym else "NOT_EVALUATED"
+        res.cex_flow_disp = _build_cex_flow_disp(
+            flow_info=None,
+            flow_status=flow_status,
+            net_usd=0.0,
+            qty_usd=None,
+            drift_usd=None,
+            win_min_h=None,
+            win_max_h=None,
+            is_dup_sym=is_dup_sym,
+            sym=sym,
+            chain=t.chain,
+        )
 
     # ── 2.2 出货风控与结构化原子归因（按 DRAWDOWN_GATE_V2_ENABLED 分流 V1/V2）──
     _v2_on = bool(getattr(config, "DRAWDOWN_GATE_V2_ENABLED", False))

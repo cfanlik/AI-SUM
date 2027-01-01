@@ -45,6 +45,14 @@ def format_price(val) -> str:
     return f"${s}"
 
 
+def escape_md_cell(val) -> str:
+    """转义 Markdown 表格单元格内容：去除换行，将内部裸 | 替换为 · 防拆列。"""
+    if val is None:
+        return ""
+    s = str(val).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return s.replace("|", "·")
+
+
 def format_token_cell(symbol: str, chain: str) -> str:
     """标准代币列格式化，兼顾 60天持币抽屉触发与跨链区分"""
     sym = (symbol or "?").upper()
@@ -81,7 +89,7 @@ def _render_screen8_table(items: list[dict]) -> list[str]:
         elif status_badge == "CHURN_ALERT":
             status_badge = "⚠️ **筹码松动**"
         lines.append(
-            f"| `{d.get('confidence_tier', 'L3-Watch')}` | {tok_cell} | {d.get('meta_score', 0.0):.2f} | {calib_str} | {d.get('consec_acc', 0)} 轮 | {d.get('retention_7d', 0.0):.1f}% | {d.get('score_sigma', 0.0):.2f} | {status_badge} | {d.get('action_guide', '')} |"
+            f"| `{escape_md_cell(d.get('confidence_tier', 'L3-Watch'))}` | {escape_md_cell(tok_cell)} | {d.get('meta_score', 0.0):.2f} | {escape_md_cell(calib_str)} | {d.get('consec_acc', 0)} 轮 | {d.get('retention_7d', 0.0):.1f}% | {d.get('score_sigma', 0.0):.2f} | {escape_md_cell(status_badge)} | {escape_md_cell(d.get('action_guide', ''))} |"
         )
     return lines
 
@@ -186,7 +194,7 @@ def generate_report(
             _cum_s = f"{_cum_s}@{_ref_d}"
         price_disp = f"{p_str} ({_r24_s}/{_r7_s}/30dDD:{_dd30_s} \\| 旧:{_cum_s})"
 
-        cex_disp = getattr(r, "cex_flow_desc", "") or "NOT_EVALUATED (无CEX映射)"
+        cex_disp = escape_md_cell(getattr(r, "cex_flow_disp", "") or getattr(r, "cex_flow_desc", "") or "NOT_EVALUATED (无CEX映射)")
 
         status = getattr(r, "lifecycle_status", "NORMAL")
         delta = getattr(r, "fit_score_delta", 0.0)
@@ -202,7 +210,7 @@ def generate_report(
             reason = default_reason or _raw_dump or "证据缺失 (NOT_EVALUATED)"
         strategy = getattr(r, "fit_action_guide", "") or default_strategy
 
-        return f"| **{category}** | {tok_str} | {score_pair} | {price_disp} | {cex_disp} | {fit_disp} | {reason} | {strategy} |"
+        return f"| **{escape_md_cell(category)}** | {escape_md_cell(tok_str)} | {escape_md_cell(score_pair)} | {price_disp} | {cex_disp} | {escape_md_cell(fit_disp)} | {escape_md_cell(reason)} | {escape_md_cell(strategy)} |"
 
     # 1. 稳健真金 (L1-Alpha)
     for r in l1_alpha[:5]:
@@ -218,9 +226,21 @@ def generate_report(
     for r in l1_squeeze[:3]:
         md_lines.append(_render_s1_row("⚡ L1-Squeeze (轧空博弈)", r, "极浅池高换手轧空，筹码向CEX归集", "仅限短线带止损博弈，严禁长线死锁"))
 
-    # 3. 高位过热纠偏 (如 PROS)
+    # 3. 高位过热纠偏（如实渲染触发原因，严禁硬套“暴涨”静态文案）
     for r in overheating[:3]:
-        md_lines.append(_render_s1_row("⚠️ 高位过热 (止盈)", r, "信号累积暴涨过热，动能边际衰减，触顶预警", "现货高位止盈 / 杜绝追高"))
+        _oh_parts = []
+        _r7_o = getattr(r, "rolling_7d_ret_strict", None)
+        _r24_o = getattr(r, "ret_24h_asof", None)
+        _c_acc = int(getattr(r, "consec_acc", 0) or 0)
+        _sig_o = float(getattr(r, "series_std", 0.0) or 0.0)
+        if _r7_o is not None:
+            _oh_parts.append(f"近7d={_r7_o:+.1f}%")
+        if _r24_o is not None:
+            _oh_parts.append(f"24h={_r24_o:+.1f}%")
+        _oh_parts.append(f"score={r.meta_score:.2f}, consec={_c_acc}, σ={_sig_o:.2f}")
+        _oh_guide = getattr(r, "fit_action_guide", "") or "高位风险提示 / 规避追高"
+        _oh_reason = f"{_oh_guide} ({', '.join(_oh_parts)})"
+        md_lines.append(_render_s1_row("⚠️ 高位过热 (止盈)", r, _oh_reason, _oh_guide))
 
     # 4. 致命破位拦截（严格由真实原子原因渲染，严禁虚假充值兜底）
     for r in breakdown_blocked[:5]:
@@ -304,7 +324,7 @@ def generate_report(
 
         tok_str = format_token_cell(r.token_symbol, r.chain)
         md_lines.append(
-            f"| **{rank}** | {tok_str} | **{r.meta_score:.2f}** | {tier_badge} | `{traj}` {std_str} | {vl_str} | {inst_str} | {cex_str} | {cost_price_cell} | {pnl_str} | {desc} |"
+            f"| **{rank}** | {escape_md_cell(tok_str)} | **{r.meta_score:.2f}** | {escape_md_cell(tier_badge)} | `{escape_md_cell(traj)}` {escape_md_cell(std_str)} | {vl_str} | {inst_str} | {escape_md_cell(cex_str)} | {escape_md_cell(cost_price_cell)} | {pnl_str} | {escape_md_cell(desc)} |"
         )
 
     # ── 新入池流水覆盖不足观察区 (INSUFFICIENT_FLOW_COVERAGE) ──
@@ -805,7 +825,7 @@ def generate_report(
                     crowd = r["crowd_type"]
                 cons_str = f"{r['consistency_pct']:.0f}% 流出"
                 warn = r["warning_msg"]
-                md_lines.append(f"| {sym_str} | {net_str} | {delta_str} | {pct_str} | {tx_str} | {ticket_str} | {cons_str} | {crowd} | {warn} |")
+                md_lines.append(f"| {escape_md_cell(sym_str)} | {escape_md_cell(net_str)} | {escape_md_cell(delta_str)} | {escape_md_cell(pct_str)} | {escape_md_cell(tx_str)} | {escape_md_cell(ticket_str)} | {escape_md_cell(cons_str)} | {escape_md_cell(crowd)} | {escape_md_cell(warn)} |")
 
             if micro_matrix:
                 md_lines.extend([
@@ -816,7 +836,7 @@ def generate_report(
                     "| :--- | :--- | :---: | :---: | :--- | :--- |",
                 ])
                 for m in micro_matrix:
-                    md_lines.append(f"| **{m['category']}** | {m['tokens']} | {m['tx_range']} | **{m['ticket_range']}** | {m['desc']} | {m['strategy']} |")
+                    md_lines.append(f"| **{escape_md_cell(m['category'])}** | {escape_md_cell(m['tokens'])} | {escape_md_cell(m['tx_range'])} | **{escape_md_cell(m['ticket_range'])}** | {escape_md_cell(m['desc'])} | {escape_md_cell(m['strategy'])} |")
     except Exception as e:
         logger.error(f"第九屏构建失败: {e}", exc_info=True)
 
@@ -987,7 +1007,7 @@ def generate_report(
                     tags.append("WHALE_LOCK_GUARD")
                 tag_str = "`" + ",".join(tags) + "`" if tags else "—"
                 thesis_str = t["thesis"]
-                md_lines.append(f"| {sym_str} | {traj_str} | {range_str} | {delta_str} | {step_str} | {px_fr_str} | {sigma_str} | {score_str} | {tag_str} | {thesis_str} |")
+                md_lines.append(f"| {escape_md_cell(sym_str)} | {escape_md_cell(traj_str)} | {escape_md_cell(range_str)} | {escape_md_cell(delta_str)} | {escape_md_cell(step_str)} | {escape_md_cell(px_fr_str)} | {escape_md_cell(sigma_str)} | {escape_md_cell(score_str)} | {escape_md_cell(tag_str)} | {escape_md_cell(thesis_str)} |")
     except Exception as e:
         logger.error(f"第十一屏构建失败: {e}", exc_info=True)
 
