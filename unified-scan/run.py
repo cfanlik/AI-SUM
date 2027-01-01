@@ -75,7 +75,7 @@ def _analyze_token(conn, token: dict, online: bool = True) -> UnifiedResult | No
     # 3. 相邻快照 diff → A2(聚合) + A3(新鲸)
     a2 = {"triggered": False, "level": None}
     a3 = {"triggered": False, "level": None}
-    acc_hold_pct = 0.0
+    acc_hold_pct = None
     if len(snap_times) >= 2:
         prev_snap = snap_times[-2]
         prev_holders = db_loader.load_snapshot_holders(conn, chain, addr, prev_snap, 300)
@@ -83,6 +83,12 @@ def _analyze_token(conn, token: dict, online: bool = True) -> UnifiedResult | No
         a2 = check_a2(diff)
         a3 = check_a3(diff)
         acc_hold_pct = diff.acc_hold_new
+    elif latest_holders:
+        acc_hold_pct = round(sum(
+            float((h.get("hold_percentage") if isinstance(h, dict) else getattr(h, "hold_percentage", 0.0)) or 0.0)
+            for h in latest_holders
+            if (h.get("is_accumulating") if isinstance(h, dict) else getattr(h, "is_accumulating", False))
+        ), 4)
 
     # 4. 全快照统计 → A4(CEX流出) + D1(CEX流入)
     stats = db_loader.load_snapshot_stats_series(conn, chain, addr)

@@ -93,10 +93,13 @@ def main():
     # ── Step 1 (C3 原子管道): 预读最近 5 轮历史得分算前置 series_std，供 arbitrate 判断过热与波动 ──
     try:
         import numpy as _np
+        from arbitrator import _version_family_clause as _vfc
+        _vf_run = "V2" if getattr(config, "DRAWDOWN_GATE_V2_ENABLED", False) else "V1"
+        _vf_sql = _vfc(conn, _vf_run == "V2")
         hist_rows = conn.execute(
-            """SELECT chain, lower(token_address) AS addr, meta_score, scan_time
+            f"""SELECT chain, lower(token_address) AS addr, meta_score, scan_time
                FROM meta_snapshots
-               WHERE scan_time < ?
+               WHERE scan_time < ?{_vf_sql}
                ORDER BY scan_time DESC LIMIT 2000""",
             (scan_time,)
         ).fetchall()
@@ -123,7 +126,7 @@ def main():
     all_arbitrated = [arbitrate(d, hop2_pct=hop2_map.get((d.chain.lower(), d.token_address.lower()), hop2_map.get(d.token_address.lower(), 0.0)), conn=conn, scan_time=scan_time, dup_symbols=dup_symbols) for d in all_data]
 
     # ── Step 3: 内存态趋势分析 + 第八屏真实价格校准（含 Gate 0.5 -15% 一票否决同步覆写）──
-    trend = analyze_trend(conn, all_arbitrated, scan_time)
+    trend = analyze_trend(conn, all_arbitrated, scan_time, version_family=("V2" if getattr(config, "DRAWDOWN_GATE_V2_ENABLED", False) else "V1"))
     if trend.has_prev:
         logger.info(f"趋势对比: vs {trend.prev_scan_time} | "
                      f"新进{len(trend.newcomers)} 退出{len(trend.exits)} "
@@ -231,6 +234,7 @@ def main():
             "cex_qty_net_flow_usd": getattr(r, "cex_qty_net_flow_usd", None),
             "cex_val_drift_usd": getattr(r, "cex_val_drift_usd", None),
             "cex_flow_basis": getattr(r, "cex_flow_basis", "NOT_EVALUATED"),
+            "rule_version": getattr(r, "rule_version", "V2.1" if getattr(config, "DRAWDOWN_GATE_V2_ENABLED", False) else "V1_ROLLBACK"),
         })
 
     # ── 矛盾检测 ──

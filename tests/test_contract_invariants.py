@@ -24,7 +24,7 @@ def _with_mv_modules():
         "config", "collector", "arbitrator", "price_fit_radar",
         "report_generator", "cex_divergence_analyzer",
         "defillama_resonator", "history_report", "gecko_price_resolver",
-        "asof_price_metrics",
+        "asof_price_metrics", "trend_analyzer",
     )
     saved = {k: sys.modules.pop(k) for k in conflict if k in sys.modules}
     old_path = list(sys.path)
@@ -651,6 +651,284 @@ class TestContractInvariants(unittest.TestCase):
             self.assertAlmostEqual(re["price_now_ret"], -5.0, places=2)
             self.assertAlmostEqual(rl["price_now_ret"], -12.5, places=2)
             sumc.close()
+
+    def test_inv11_readonly_src_write_denied(self):
+        """INV-11: 只读源库句柄尝试写操作必须触发 OperationalError 失败（负向门禁验证）。"""
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / "ro_src.db"
+            c0 = sqlite3.connect(str(dbp))
+            c0.execute("CREATE TABLE t (x INTEGER)")
+            c0.commit()
+            c0.close()
+            ro = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
+            ro.execute("PRAGMA query_only=ON")
+            with self.assertRaises(sqlite3.OperationalError):
+                ro.execute("INSERT INTO t VALUES (1)")
+            ro.close()
+
+    def test_inv12_trend_same_score_no_skip(self):
+        """INV-12: 相邻两轮同分 (8.7 -> 8.7) 必须完整保留两轮，严禁同分吞批。"""
+        import trend_analyzer as ta
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / "sum.db"
+            c = sqlite3.connect(str(dbp))
+            c.row_factory = sqlite3.Row
+            c.execute("CREATE TABLE meta_snapshots (scan_time TEXT, chain TEXT, token_address TEXT, meta_score REAL, gate_source TEXT, rule_version TEXT)")
+            c.execute("INSERT INTO meta_snapshots VALUES ('2026-12-31 19:38:17', 'base', '0xph', 8.7, 'NONE', 'V2.0')")
+            c.commit()
+            sm = ta.compute_token_series(c, "base", "0xph", "2027-01-01 05:25:28", 8.7, "SYMP", 1.0, version_family="V2")
+            self.assertEqual(sm.scores_trajectory, [8.7, 8.7])
+            self.assertIn("8.7 → 8.7 (n=2/5)", sm.trajectory_str)
+            c.close()
+
+    def test_inv13_version_switch_first_round_no_false_burst(self):
+        """INV-13: V1 -> V2 版本切换首轮绝不混算跨版本分差，禁输出加速上攻爆发。"""
+        import trend_analyzer as ta
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / "sum.db"
+            c = sqlite3.connect(str(dbp))
+            c.row_factory = sqlite3.Row
+            c.execute("CREATE TABLE meta_snapshots (scan_time TEXT, chain TEXT, token_address TEXT, meta_score REAL, gate_source TEXT, rule_version TEXT)")
+            c.execute("INSERT INTO meta_snapshots VALUES ('2026-12-31 05:22:12', 'bsc', '0xsw', -4.0, 'GATE_0.5', 'V1_LEGACY')")
+            c.commit()
+            sm = ta.compute_token_series(c, "bsc", "0xsw", "2026-12-31 19:38:17", 1.0, "SYMSW", 0.5, version_family="V2")
+            self.assertEqual(sm.scores_trajectory, [1.0])
+            self.assertIn("Δ=NOT_EVALUATED", sm.summary_thesis)
+            self.assertNotIn("加速上攻爆发", sm.summary_thesis)
+            c.close()
+
+    def test_inv14_primary_pool_isolates_dust_pool_peak_and_latest(self):
+        """INV-14: 粉尘池旧高点 ($379) 或粉尘池末点 ($72) 绝不污染主池 30dDD 与现价。"""
+        from asof_price_metrics import compute_asof_price_metrics
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / "src.db"
+            c = sqlite3.connect(str(dbp))
+            c.execute("CREATE TABLE gecko_market_data (chain TEXT, token_address TEXT, pool_address TEXT, scan_time TEXT, price_usd REAL, reserve_usd REAL, volume_24h REAL, vl_ratio REAL)")
+            base_dt = datetime(2027, 1, 1, 5, 0, 0)
+            for d_ago in (29, 20, 7, 1, 0):
+                ts = (base_dt - timedelta(days=d_ago)).strftime("%Y-%m-%d %H:%M:%S")
+                c.execute("INSERT INTO gecko_market_data VALUES ('bsc','0xmp','0xmainpool',?,0.10,220000,80000,0.36)", (ts,))
+            c.execute("INSERT INTO gecko_market_data VALUES ('bsc','0xmp','0xdustold',?,0.25,379,5,0.01)", ((base_dt - timedelta(days=15)).strftime("%Y-%m-%d %H:%M:%S"),))
+            c.execute("INSERT INTO gecko_market_data VALUES ('bsc','0xmp','0xdustnew',?,0.02,72,3,0.04)", ((base_dt + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S"),))
+            c.commit()
+            m = compute_asof_price_metrics(c, "bsc", "0xmp", "2027-01-01 05:30:00")
+            self.assertEqual(m["primary_pool"], "0xmainpool")
+            self.assertAlmostEqual(m["price_as_of"], 0.10, places=6)
+            self.assertAlmostEqual(m["drawdown_30d_pct"], 0.0, places=2)
+            self.assertEqual(m["price_staleness"], "FRESH")
+            self.assertEqual(m["price_completeness"], "COMPLETE")
+            c.close()
+
+    def test_inv15_stale_quote_blocks_acc_and_ultra_acc(self):
+        """INV-15: 末点报价滞后 >24h 必标 STALE_24H，并阻断 ACC / ULTRA_ACC 晋级。"""
+        from asof_price_metrics import compute_asof_price_metrics
+        from collector import TokenEngineData
+        import arbitrator as arb
+        import config
+        old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
+        config.DRAWDOWN_GATE_V2_ENABLED = True
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                dbp = Path(td) / "src.db"
+                c = sqlite3.connect(str(dbp))
+                c.execute("CREATE TABLE gecko_market_data (chain TEXT, token_address TEXT, pool_address TEXT, scan_time TEXT, price_usd REAL, reserve_usd REAL, volume_24h REAL, vl_ratio REAL)")
+                end_dt = datetime(2026, 12, 31, 5, 0, 0)
+                for d_ago in (29, 7, 1, 0):
+                    ts = (end_dt - timedelta(days=d_ago)).strftime("%Y-%m-%d %H:%M:%S")
+                    c.execute("INSERT INTO gecko_market_data VALUES ('bsc','0xst','0xp',?,1.0,200000,50000,0.25)", (ts,))
+                c.commit()
+                m = compute_asof_price_metrics(c, "bsc", "0xst", "2027-01-01 05:25:28")
+                self.assertEqual(m["price_staleness"], "STALE_24H")
+                self.assertIsNone(m["ret_24h_asof"])
+                t = TokenEngineData(
+                    chain="bsc", token_address="0xst", token_symbol="SYMST",
+                    master_signal="DIAMOND", unified_signal="DIAMOND", whale_level="HIGH",
+                    acc_hold_pct=8.0, asof_evaluated=True,
+                    ret_24h_asof=m["ret_24h_asof"], rolling_7d_ret_strict=m["rolling_7d_ret_strict"],
+                    drawdown_30d_pct=m["drawdown_30d_pct"], price_staleness=m["price_staleness"],
+                    price_completeness=m["price_completeness"],
+                )
+                r = arb.arbitrate(t)
+                self.assertEqual(r.meta_verdict, "NEUTRAL")
+                self.assertEqual(r.stage, "WATCHLIST")
+                self.assertNotEqual(r.lifecycle_status, "ULTRA_ACC")
+                self.assertIn("QUOTE_STALE_24H", [a["code"] for a in r.gate_atoms])
+                c.close()
+        finally:
+            config.DRAWDOWN_GATE_V2_ENABLED = old_v2
+
+    def test_inv16_avail_peak_dd_and_missing_window_cap(self):
+        """INV-16: 同池 23.7d -33% 必命中 AVAIL_PEAK_DD_BREACH 拦截；双缺窗必封顶 WATCHLIST。"""
+        from collector import TokenEngineData
+        import arbitrator as arb
+        import config
+        old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
+        config.DRAWDOWN_GATE_V2_ENABLED = True
+        try:
+            t_m = TokenEngineData(
+                chain="bsc", token_address="0xm1", token_symbol="SYMM",
+                master_signal="DIAMOND", unified_signal="DIAMOND", acc_hold_pct=5.0,
+                asof_evaluated=True, ret_24h_asof=-2.0, rolling_7d_ret_strict=-5.0,
+                drawdown_30d_pct=None, avail_peak_dd_pct=-33.09, avail_span_days=23.73,
+                price_staleness="FRESH", price_completeness="PARTIAL",
+            )
+            rm = arb.arbitrate(t_m)
+            self.assertEqual(rm.lifecycle_status, "DECAY_BREAKDOWN")
+            self.assertEqual(rm.meta_verdict, "DIST")
+            self.assertIn("AVAIL_PEAK_DD_BREACH", [a["code"] for a in rm.gate_atoms])
+
+            t_aio = TokenEngineData(
+                chain="bsc", token_address="0xaio1", token_symbol="SYMAIO",
+                master_signal="DIAMOND", unified_signal="DIAMOND", whale_level="HIGH",
+                acc_hold_pct=8.0, asof_evaluated=True, ret_24h_asof=None,
+                rolling_7d_ret_strict=30.68, drawdown_30d_pct=None,
+                avail_peak_dd_pct=-4.01, avail_span_days=24.17,
+                price_staleness="FRESH", price_completeness="PARTIAL",
+            )
+            ra = arb.arbitrate(t_aio)
+            self.assertEqual(ra.meta_verdict, "NEUTRAL")
+            self.assertEqual(ra.stage, "WATCHLIST")
+            self.assertNotEqual(ra.lifecycle_status, "ULTRA_ACC")
+            self.assertIn("PENDING_PRICE_EVIDENCE", [a["code"] for a in ra.gate_atoms])
+        finally:
+            config.DRAWDOWN_GATE_V2_ENABLED = old_v2
+
+    def test_inv17_cex_short_window_and_cross_chain_no_hard_block(self):
+        """INV-17: 12.2h 短窗或跨链同名 XRP(bsc) 绝不单独触发 DECAY_BREAKDOWN 且不写 18-30h。"""
+        from collector import TokenEngineData
+        import arbitrator as arb
+        import config
+        old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
+        old_cache = (arb._cex_flow_cache, arb._cex_flow_cache_time, arb._cex_flow_cache_path, arb._cex_flow_status)
+        config.DRAWDOWN_GATE_V2_ENABLED = True
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                src_p = Path(td) / "select.db"
+                c = sqlite3.connect(str(src_p))
+                now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute("CREATE TABLE cex_flow_snapshots (batch_date TEXT, category TEXT, item_name TEXT, inflow_usd REAL, outflow_usd REAL, net_flow_usd REAL, tx_count INTEGER, ticket_avg_usd REAL, qty_net_flow_usd REAL, valuation_drift_usd REAL, window_min_h REAL, window_max_h REAL, exchange_count INTEGER, flow_basis TEXT)")
+                c.execute("INSERT INTO cex_flow_snapshots VALUES (?,'TOKEN','XRP',6000000,400000,5600000,0,0,5590000,10000,12.15,12.68,4,'QTY_DELTA_MIDPRICE')", (now_s,))
+                c.commit()
+                c.close()
+                arb._cex_flow_cache = None
+                old_env = os.environ.get("SRC_DB_PATH")
+                os.environ["SRC_DB_PATH"] = str(src_p)
+                try:
+                    t = TokenEngineData(
+                        chain="bsc", token_address="0xxrp", token_symbol="XRP",
+                        master_signal="RED", asof_evaluated=True,
+                        ret_24h_asof=0.59, rolling_7d_ret_strict=-3.93, drawdown_30d_pct=-20.39,
+                        price_staleness="FRESH", price_completeness="COMPLETE", acc_hold_pct=5.0,
+                    )
+                    r = arb.arbitrate(t)
+                    self.assertNotEqual(r.lifecycle_status, "DECAY_BREAKDOWN")
+                    self.assertEqual(r.cex_flow_status, "NEUTRAL")
+                    self.assertEqual(r.cex_mapping_status, "UNVERIFIED_CROSS_CHAIN")
+                    for a in r.gate_atoms:
+                        if "CEX_" in a.get("code", ""):
+                            self.assertNotEqual(a.get("window"), "18-30h")
+                            self.assertEqual(a.get("window"), "12.2-12.7h")
+                finally:
+                    if old_env is None:
+                        os.environ.pop("SRC_DB_PATH", None)
+                    else:
+                        os.environ["SRC_DB_PATH"] = old_env
+        finally:
+            config.DRAWDOWN_GATE_V2_ENABLED = old_v2
+            arb._cex_flow_cache, arb._cex_flow_cache_time, arb._cex_flow_cache_path, arb._cex_flow_status = old_cache
+
+    def test_inv18_cex_qty_vs_val_drift_honest_display(self):
+        """INV-18: qty=+245K, drift=+810K (total=+1.06M) 绝不在展示列印出 充值抛压。"""
+        from collector import TokenEngineData
+        import arbitrator as arb
+        import config
+        old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
+        old_cache = (arb._cex_flow_cache, arb._cex_flow_cache_time, arb._cex_flow_cache_path, arb._cex_flow_status)
+        config.DRAWDOWN_GATE_V2_ENABLED = True
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                src_p = Path(td) / "select.db"
+                c = sqlite3.connect(str(src_p))
+                now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                c.execute("CREATE TABLE cex_flow_snapshots (batch_date TEXT, category TEXT, item_name TEXT, inflow_usd REAL, outflow_usd REAL, net_flow_usd REAL, tx_count INTEGER, ticket_avg_usd REAL, qty_net_flow_usd REAL, valuation_drift_usd REAL, window_min_h REAL, window_max_h REAL, exchange_count INTEGER, flow_basis TEXT)")
+                c.execute("INSERT INTO cex_flow_snapshots VALUES (?,'TOKEN','SYMQV',1056058,0,1056058,0,0,245630,810428,23.1,23.7,3,'QTY_DELTA_MIDPRICE')", (now_s,))
+                c.commit()
+                c.close()
+                arb._cex_flow_cache = None
+                old_env = os.environ.get("SRC_DB_PATH")
+                os.environ["SRC_DB_PATH"] = str(src_p)
+                try:
+                    t = TokenEngineData(chain="bsc", token_address="0xqv", token_symbol="SYMQV", master_signal="RED")
+                    r = arb.arbitrate(t)
+                    self.assertEqual(r.cex_flow_status, "NEUTRAL")
+                    self.assertIn("币量流 +$245.6K", r.cex_flow_disp)
+                    self.assertIn("估值漂移 +$810.4K", r.cex_flow_disp)
+                    self.assertNotIn("充值抛压", r.cex_flow_disp)
+                finally:
+                    if old_env is None:
+                        os.environ.pop("SRC_DB_PATH", None)
+                    else:
+                        os.environ["SRC_DB_PATH"] = old_env
+        finally:
+            config.DRAWDOWN_GATE_V2_ENABLED = old_v2
+            arb._cex_flow_cache, arb._cex_flow_cache_time, arb._cex_flow_cache_path, arb._cex_flow_status = old_cache
+
+    def test_inv19_markdown_escape_pipe_preserves_8_cols(self):
+        """INV-19: 单元格含裸 | 必须被 escape_md_cell 安全替换，保持严格 8 列（9 个分隔符）。"""
+        import report_generator as rg
+        from arbitrator import MetaResult
+        self.assertEqual(rg.escape_md_cell("a|b|c\nd"), "a·b·c d")
+        r = MetaResult(
+            chain="eth", token_address="0xpipe", token_symbol="SYMP",
+            meta_score=-2.4, calibrated_score=0.0, meta_verdict="DIST",
+            confidence_tier="DENIED", lifecycle_status="DENIED",
+            cex_flow_desc="+6K (币量流|SYMBOL_AGG_UNMAPPED|反向)",
+            dump_reasons="原因A|原因B",
+        )
+        md = rg.generate_report([], [r], 1, "2027-01-01 05:25:28", all_arbitrated=[r], write_files=False)
+        in_s1 = False
+        found_s1 = False
+        for ln in md.splitlines():
+            if "第一屏：全局红绿灯" in ln:
+                in_s1 = True
+                continue
+            if in_s1 and ln.startswith("---"):
+                in_s1 = False
+            if in_s1 and "SYMP [ETH]" in ln and ln.startswith("|"):
+                found_s1 = True
+                self.assertEqual(ln.replace("\\|", "").count("|"), 9, f"Broken S1 cols: {ln}")
+                self.assertNotIn("|SYMBOL_AGG_UNMAPPED|", ln)
+        self.assertTrue(found_s1, "SYMP [ETH] missing in S1")
+
+    def test_inv20_single_snap_ahp_and_no_underwater_overheating(self):
+        """INV-20: 无正涨幅水下币绝不判 OVERHEATING 且不与 HIGH_DIVERGENCE 叠扣；单快照聚合 acc_hold_pct。"""
+        from collector import TokenEngineData
+        import arbitrator as arb
+        import price_fit_radar as pfr
+        import config
+        old_v2 = config.DRAWDOWN_GATE_V2_ENABLED
+        config.DRAWDOWN_GATE_V2_ENABLED = True
+        try:
+            t = TokenEngineData(
+                chain="bsc", token_address="0xuw", token_symbol="SYMUNW",
+                master_signal="DIAMOND", asof_evaluated=True,
+                ret_24h_asof=-0.5, rolling_7d_ret_strict=-2.0, drawdown_30d_pct=-10.0,
+                price_now_ret=-53.9, price_staleness="FRESH", price_completeness="COMPLETE",
+                series_std=3.13, acc_hold_pct=5.0,
+            )
+            r = arb.arbitrate(t)
+            r.consec_acc = 1
+            r.series_std = 3.13
+            c = pfr.calculate_fit_calibration(r, t)
+            self.assertNotEqual(c.lifecycle_status, "OVERHEATING")
+            self.assertEqual(c.lifecycle_status, "HIGH_DIVERGENCE")
+            self.assertAlmostEqual(c.fit_delta, -0.92, places=2)
+        finally:
+            config.DRAWDOWN_GATE_V2_ENABLED = old_v2
+
+        us_run_src = (ROOT / "unified-scan" / "run.py").read_text(encoding="utf-8")
+        self.assertIn("elif latest_holders:", us_run_src)
+        self.assertNotIn("acc_hold_pct = 0.0\n    if len(snap_times) >= 2:", us_run_src)
 
 if __name__ == "__main__":
     unittest.main()

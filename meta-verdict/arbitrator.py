@@ -72,6 +72,7 @@ class MetaResult:
     cex_flow_tx_cnt:    int   = 0               # 24h CEX 交易笔数
     cex_flow_status:    str   = "NEUTRAL"       # ULTRA_ACC / OUTFLOW_ACC / INFLOW_DUMP / NEUTRAL / SOURCE_STALE
     cex_flow_desc:      str   = ""              # 资金流文本摘要 (如 -$2.45M 净提现)
+    cex_flow_disp:      str   = ""              # Stage A 纯展示文本（币量流 · 估值漂移 · 真实窗口，严禁裸 |）
 
     # 5 轮时序拟合特征
     series_trajectory: str   = ""
@@ -147,6 +148,12 @@ class MetaResult:
     cex_exchange_count:       int | None = None
     acc_hold_pct:             float | None = None
     stake_tier:               str = "NOT_EVALUATED"
+    avail_peak_dd_pct:        float | None = None
+    avail_span_days:          float | None = None
+    price_staleness:          str = "NOT_EVALUATED"
+    price_completeness:       str = "NOT_EVALUATED"
+    cex_mapping_status:       str = "NOT_EVALUATED"
+    rule_version:             str = "V2.1"
 
 
 # ── 全局 CEX 资金流缓存与 Watchdog 熔断机制 ──
@@ -233,9 +240,10 @@ def load_cex_flow_data(src_db_path: str = None) -> tuple[dict[str, dict], dict[s
                 d_row["flow_basis"] = "TX_OBSERVED" if ((d_row.get("tx_count") or 0) > 0 or (d_row.get("ticket_avg_usd") or 0) > 0) else "VALUATION_DIFF_PROXY"
             token_map[r["item_name"].upper()] = d_row
 
-        # 读取宏观资金流并计算稳定币潮汐
-        macro_rows = conn.execute("""
-            SELECT item_name, inflow_usd, outflow_usd, net_flow_usd
+        # 读取宏观资金流并计算稳定币潮汐（优先原生币量流 qty_net_flow_usd）
+        _m_qty = ", qty_net_flow_usd" if "qty_net_flow_usd" in cf_cols else ""
+        macro_rows = conn.execute(f"""
+            SELECT item_name, inflow_usd, outflow_usd, net_flow_usd{_m_qty}
             FROM cex_flow_snapshots
             WHERE batch_date = ? AND category IN ('MACRO', 'TOKEN')
         """, (batch_date_str,)).fetchall()
@@ -243,14 +251,15 @@ def load_cex_flow_data(src_db_path: str = None) -> tuple[dict[str, dict], dict[s
         macro_data = {"stablecoin_tide": 0.0, "usdt_net": 0.0, "usdc_net": 0.0, "btc_net": 0.0, "eth_net": 0.0}
         for mr in macro_rows:
             item = mr["item_name"].upper()
+            _mv = mr["qty_net_flow_usd"] if ("qty_net_flow_usd" in mr.keys() and mr["qty_net_flow_usd"] is not None) else mr["net_flow_usd"]
             if item == "USDT":
-                macro_data["usdt_net"] = mr["net_flow_usd"]
+                macro_data["usdt_net"] = _mv
             elif item == "USDC":
-                macro_data["usdc_net"] = mr["net_flow_usd"]
+                macro_data["usdc_net"] = _mv
             elif item == "BTC":
-                macro_data["btc_net"] = mr["net_flow_usd"]
+                macro_data["btc_net"] = _mv
             elif item == "ETH":
-                macro_data["eth_net"] = mr["net_flow_usd"]
+                macro_data["eth_net"] = _mv
 
         macro_data["stablecoin_tide"] = macro_data["usdt_net"] + macro_data["usdc_net"]
         conn.close()
@@ -269,6 +278,77 @@ def load_cex_flow_data(src_db_path: str = None) -> tuple[dict[str, dict], dict[s
         return {}, {}, "ERROR"
 
 
+_CROSS_CHAIN_POR_BASES = {
+    "XRP", "BTC", "WBTC", "BTCB", "ETH", "WETH", "SOL", "ADA", "DOGE",
+    "DOT", "ATOM", "FIL", "LTC", "BCH", "TRX", "TON", "SUI", "APT",
+    "NEAR", "AVAX", "LINK", "UNI",
+}
+_NATIVE_CHAINS = {
+    "ETH": {"eth", "ethereum"},
+    "WETH": {"eth", "ethereum"},
+    "SOL": {"sol", "solana"},
+    "BTC": {"btc", "bitcoin"},
+    "TRX": {"tron", "trx"},
+    "TON": {"ton"},
+    "SUI": {"sui"},
+    "APT": {"apt", "aptos"},
+    "AVAX": {"avax", "avalanche"},
+}
+
+
+def _fmt_cex_usd(val: float | None) -> str:
+    if val is None:
+        return "N/A"
+    v = float(val)
+    sign = "+" if v >= 0 else "-"
+    av = abs(v)
+    if av >= 1e6:
+        return f"{sign}${av/1e6:.2f}M"
+    if av >= 1e3:
+        return f"{sign}${av/1e3:.1f}K"
+    return f"{sign}${av:.0f}"
+
+
+def _build_cex_flow_disp(
+    *,
+    flow_info: dict | None,
+    flow_status: str,
+    net_usd: float,
+    qty_usd: float | None,
+    drift_usd: float | None,
+    win_min_h: float | None,
+    win_max_h: float | None,
+    is_dup_sym: bool,
+    sym: str,
+    chain: str,
+) -> str:
+    if not flow_info:
+        if flow_status == "SOURCE_STALE":
+            return "数据熔断"
+        return "NOT_EVALUATED (无CEX映射)"
+    if win_min_h is not None and win_max_h is not None:
+        win_str = f"{float(win_min_h):.1f}-{float(win_max_h):.1f}h"
+    elif win_min_h is not None:
+        win_str = f"{float(win_min_h):.1f}h"
+    else:
+        win_str = "窗未知"
+    flags = []
+    if win_min_h is not None and float(win_min_h) < 18.0:
+        flags.append("短窗回退")
+    su = (sym or "").upper()
+    ch = (chain or "").lower()
+    is_xchain = su in _CROSS_CHAIN_POR_BASES and ch not in _NATIVE_CHAINS.get(su, set())
+    if is_dup_sym:
+        flags.append("重名未映射")
+    if is_xchain or not is_dup_sym:
+        flags.append("Symbol代理")
+    flag_str = ("·" + "·".join(flags)) if flags else ""
+    if qty_usd is not None:
+        eff_drift = drift_usd if drift_usd is not None else (net_usd - float(qty_usd))
+        return f"币量流 {_fmt_cex_usd(qty_usd)} · 估值漂移 {_fmt_cex_usd(eff_drift)} ({win_str}{flag_str})"
+    return f"估值差代理 {_fmt_cex_usd(net_usd)} ({win_str}{flag_str})"
+
+
 def calculate_resilience_norm(raw_val: float | None) -> float | None:
     """Sigmoid 稳健归一化，消除离群极值影响，映射至 [0.0, 1.0]"""
     if raw_val is None:
@@ -280,21 +360,43 @@ def calculate_resilience_norm(raw_val: float | None) -> float | None:
         return 0.5
 
 
-def get_prev_consec_acc(conn: sqlite3.Connection, chain: str, token_address: str, before_scan_time: str = "") -> int:
-    """获取代币在当前快照之前的历史连续 ACC 轮次（传 before_scan_time 时严格防未来穿越）。"""
+def _meta_cols_safe(conn: sqlite3.Connection) -> set[str]:
+    try:
+        return {r[1] for r in conn.execute("PRAGMA table_info(meta_snapshots)").fetchall()}
+    except Exception:
+        return set()
+
+
+def _version_family_clause(conn: sqlite3.Connection, v2_on: bool) -> str:
+    cols = _meta_cols_safe(conn)
+    parts = []
+    if "rule_version" in cols:
+        parts.append("COALESCE(rule_version, '') LIKE 'V2%'")
+    if "gate_source" in cols:
+        parts.append("gate_source = 'GATE_V2'")
+    parts.append("scan_time >= '2026-12-31 19:38:17'")
+    v2_expr = "(" + " OR ".join(parts) + ")"
+    return f" AND {v2_expr}" if v2_on else f" AND NOT {v2_expr}"
+
+
+def get_prev_consec_acc(conn: sqlite3.Connection, chain: str, token_address: str, before_scan_time: str = "", version_family: str | None = None) -> int:
+    """获取代币在当前快照之前、同一大版本族内的连续 ACC 轮次（严格防穿越与跨版本污染）。"""
     if not conn:
         return 0
     try:
+        vf_sql = ""
+        if version_family in ("V2", "V1"):
+            vf_sql = _version_family_clause(conn, version_family == "V2")
         if before_scan_time:
-            cursor = conn.execute("""
+            cursor = conn.execute(f"""
                 SELECT meta_verdict FROM meta_snapshots
-                WHERE chain = ? AND lower(token_address) = lower(?) AND scan_time < ?
+                WHERE chain = ? AND lower(token_address) = lower(?) AND scan_time < ?{vf_sql}
                 ORDER BY scan_time DESC LIMIT 30
             """, (chain, token_address.lower(), before_scan_time))
         else:
-            cursor = conn.execute("""
+            cursor = conn.execute(f"""
                 SELECT meta_verdict FROM meta_snapshots
-                WHERE chain = ? AND lower(token_address) = lower(?)
+                WHERE chain = ? AND lower(token_address) = lower(?){vf_sql}
                 ORDER BY scan_time DESC LIMIT 30
             """, (chain, token_address.lower()))
         rows = cursor.fetchall()
@@ -496,8 +598,12 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     res.engine_hits = sum(1 for s in [res.master_score, res.opus_score, res.unified_score, res.whale_score, res.cb_score] if s > 0)
 
     # ── 2.1 CEX 资金流拟合集成 (保持 cex_flow_status 判定不变以保 P0 零漂移，诚实化口径文本) ──
+    _v2_on_pre = bool(getattr(config, "DRAWDOWN_GATE_V2_ENABLED", False))
     dup_set = {s.upper() for s in (dup_symbols or set())}
     is_dup_sym = bool(sym and sym in dup_set)
+    _is_xchain_por = bool(sym in _CROSS_CHAIN_POR_BASES and (t.chain or "").lower() not in _NATIVE_CHAINS.get(sym, set()))
+    _cex_map_status = "DUPLICATE_SYMBOL" if is_dup_sym else ("UNVERIFIED_CROSS_CHAIN" if _is_xchain_por else "SYMBOL_PROXY")
+    res.cex_mapping_status = _cex_map_status
     token_flows, macro_data, flow_status = load_cex_flow_data()
     flow_info = token_flows.get(sym) if token_flows else None
     
@@ -512,31 +618,55 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         res.cex_window_max_h = flow_info.get("window_max_h")
         res.cex_exchange_count = flow_info.get("exchange_count")
         _basis = flow_info.get("flow_basis") or "VALUATION_DIFF_PROXY"
-        res.cex_flow_basis = f"{_basis}|SYMBOL_AGG_UNMAPPED" if is_dup_sym else _basis
+        res.cex_flow_basis = f"{_basis}|{_cex_map_status}" if _cex_map_status != "SYMBOL_PROXY" else _basis
         _basis_zh = "币量流" if _basis == "QTY_DELTA_MIDPRICE" else ("链上交易" if _basis == "TX_OBSERVED" else "估值差代理")
-        if is_dup_sym:
-            _basis_zh = f"{_basis_zh}|SYMBOL_AGG_UNMAPPED"
+        if _cex_map_status != "SYMBOL_PROXY":
+            _basis_zh = f"{_basis_zh}·{_cex_map_status}"
 
         _qty_vs_val_conflict = (
             res.cex_qty_net_flow_usd is not None
             and ((res.cex_qty_net_flow_usd < 0 and res.cex_flow_net_usd > 0) or (res.cex_qty_net_flow_usd > 0 and res.cex_flow_net_usd < 0))
         )
         if _qty_vs_val_conflict:
-            _basis_zh = f"{_basis_zh}|币量流与估值差反向"
+            _basis_zh = f"{_basis_zh}·币量流与估值差反向"
 
-        # 净流动状态判定保留原逻辑以保 P0 冻结 8 列 100% 零漂移
-        if res.cex_flow_net_usd <= -500_000.0:
-            res.cex_flow_status = "OUTFLOW_ACC"
-            res.cex_flow_desc = f"-${abs(res.cex_flow_net_usd)/1e6:.2f}M (净流出/{_basis_zh})"
-        elif res.cex_flow_net_usd >= 1_000_000.0 or res.cex_flow_in_usd >= 5_000_000.0:
-            res.cex_flow_status = "INFLOW_DUMP"
-            res.cex_flow_desc = f"+${res.cex_flow_net_usd/1e6:.2f}M (充值抛压/{_basis_zh})"
-        else:
-            res.cex_flow_status = "NEUTRAL"
-            if abs(res.cex_flow_net_usd) >= 1e5:
-                res.cex_flow_desc = f"{res.cex_flow_net_usd/1e6:+.2f}M ({_basis_zh})"
+        _short_cex_win = res.cex_window_min_h is not None and float(res.cex_window_min_h) < 18.0
+        if _v2_on_pre:
+            # V2.1: 优先原生币量流；短窗或未确认映射一律 NEUTRAL（禁误判抛压也禁误提拔 ULTRA_ACC）
+            _eff_cex = float(res.cex_qty_net_flow_usd) if res.cex_qty_net_flow_usd is not None else float(res.cex_flow_net_usd)
+            if _short_cex_win or _cex_map_status != "SYMBOL_PROXY":
+                res.cex_flow_status = "NEUTRAL"
+            elif _eff_cex <= -500_000.0:
+                res.cex_flow_status = "OUTFLOW_ACC"
+            elif _eff_cex >= 1_000_000.0 or (res.cex_qty_net_flow_usd is None and res.cex_flow_in_usd >= 5_000_000.0):
+                res.cex_flow_status = "INFLOW_DUMP"
             else:
-                res.cex_flow_desc = f"{res.cex_flow_net_usd/1e3:+.0f}K ({_basis_zh})"
+                res.cex_flow_status = "NEUTRAL"
+        else:
+            if res.cex_flow_net_usd <= -500_000.0:
+                res.cex_flow_status = "OUTFLOW_ACC"
+            elif res.cex_flow_net_usd >= 1_000_000.0 or res.cex_flow_in_usd >= 5_000_000.0:
+                res.cex_flow_status = "INFLOW_DUMP"
+            else:
+                res.cex_flow_status = "NEUTRAL"
+
+        res.cex_flow_disp = _build_cex_flow_disp(
+            flow_info=flow_info,
+            flow_status=flow_status,
+            net_usd=res.cex_flow_net_usd,
+            qty_usd=res.cex_qty_net_flow_usd,
+            drift_usd=res.cex_val_drift_usd,
+            win_min_h=res.cex_window_min_h,
+            win_max_h=res.cex_window_max_h,
+            is_dup_sym=is_dup_sym,
+            sym=sym,
+            chain=t.chain,
+        )
+        res.cex_flow_desc = res.cex_flow_disp if _v2_on_pre else (
+            f"-${abs(res.cex_flow_net_usd)/1e6:.2f}M (净流出/{_basis_zh})" if res.cex_flow_status == "OUTFLOW_ACC"
+            else (f"+${res.cex_flow_net_usd/1e6:.2f}M (充值抛压/{_basis_zh})" if res.cex_flow_status == "INFLOW_DUMP"
+            else (f"{res.cex_flow_net_usd/1e6:+.2f}M ({_basis_zh})" if abs(res.cex_flow_net_usd) >= 1e5 else f"{res.cex_flow_net_usd/1e3:+.0f}K ({_basis_zh})"))
+        )
     else:
         res.cex_flow_status = flow_status if flow_status in ("SOURCE_STALE", "DISABLED") else "NEUTRAL"
         if flow_status == "SOURCE_STALE":
@@ -545,6 +675,18 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         else:
             res.cex_flow_desc = "NOT_EVALUATED (无CEX映射)"
             res.cex_flow_basis = "SYMBOL_AGG_UNMAPPED" if is_dup_sym else "NOT_EVALUATED"
+        res.cex_flow_disp = _build_cex_flow_disp(
+            flow_info=None,
+            flow_status=flow_status,
+            net_usd=0.0,
+            qty_usd=None,
+            drift_usd=None,
+            win_min_h=None,
+            win_max_h=None,
+            is_dup_sym=is_dup_sym,
+            sym=sym,
+            chain=t.chain,
+        )
 
     # ── 2.2 出货风控与结构化原子归因（按 DRAWDOWN_GATE_V2_ENABLED 分流 V1/V2）──
     _v2_on = bool(getattr(config, "DRAWDOWN_GATE_V2_ENABLED", False))
@@ -712,15 +854,25 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     }
     try:
         from asof_price_metrics import evaluate_drawdown_gate_v2
+        res.avail_peak_dd_pct = getattr(t, "avail_peak_dd_pct", None)
+        res.avail_span_days = getattr(t, "avail_span_days", None)
+        res.price_staleness = getattr(t, "price_staleness", "NOT_EVALUATED")
+        res.price_completeness = getattr(t, "price_completeness", "NOT_EVALUATED")
+        res.rule_version = "V2.1" if _v2_on else "V1_ROLLBACK"
         _shadow_res = evaluate_drawdown_gate_v2(
             {
                 "ret_24h_asof": res.ret_24h_asof,
                 "rolling_7d_ret_strict": res.rolling_7d_ret_strict,
                 "drawdown_30d_pct": res.drawdown_30d_pct,
                 "price_as_of_ts": res.price_as_of_ts,
+                "avail_peak_dd_pct": res.avail_peak_dd_pct,
+                "avail_span_days": res.avail_span_days,
             },
             cex_qty_net_flow_usd=res.cex_qty_net_flow_usd,
             cex_val_net_flow_usd=res.cex_flow_net_usd if flow_info else None,
+            cex_window_min_h=res.cex_window_min_h,
+            cex_window_max_h=res.cex_window_max_h,
+            cex_mapping_status=_cex_map_status,
             vl_ratio=t.vl_ratio,
             cum_ret=t.price_now_ret,
             acc_hold_pct=res.acc_hold_pct,
@@ -819,7 +971,14 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
             res.price_drawdown_gate = "PASS"
         res.gate_source = "ARBITRATOR" if is_breakdown else "NONE"
 
-    # 3. 判定 meta_verdict & stage
+    # 3. 判定 meta_verdict & stage（含 V2.1 缺测与过期报价晋级封顶）
+    _asof_eval = bool(getattr(t, "asof_evaluated", False))
+    _missing_win_cnt = sum(1 for _w in (res.ret_24h_asof, res.rolling_7d_ret_strict, res.drawdown_30d_pct) if _w is None)
+    _stale_quote_hit = bool(_v2_on and _asof_eval and res.price_staleness == "STALE_24H")
+    _missing_cap_hit = bool(_v2_on and _asof_eval and _missing_win_cnt >= 2)
+    _incomplete_px_hit = bool(_v2_on and _asof_eval and (res.price_completeness != "COMPLETE" or res.price_staleness != "FRESH"))
+    _evidence_cap_hit = False
+
     is_force_dist = (not _v2_on) and (t.price_now_ret is not None and t.price_now_ret <= -70.0)
     if is_breakdown:
         res.meta_verdict = "DIST"
@@ -837,8 +996,21 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
         res.lifecycle_status = "NORMAL"
         res.fit_action_guide = "微仓分散吸筹(<1.0%)，仅观察不介入"
     elif res.meta_score >= 3.0 and not is_force_dist:
-        res.meta_verdict = "ACC"
-        res.stage = "ACCUMULATING"
+        if _stale_quote_hit or _missing_cap_hit:
+            _evidence_cap_hit = True
+            _ev_code = "QUOTE_STALE_24H" if _stale_quote_hit else "PENDING_PRICE_EVIDENCE"
+            _ev_msg = "报价滞后超24h，禁止ACC晋级" if _stale_quote_hit else f"价格窗口缺失({_missing_win_cnt}/3)，封顶观察等待补齐证据"
+            _gate_atoms.append({"code": _ev_code, "actual": _missing_win_cnt, "threshold": 2, "window": res.price_staleness, "as_of": _as_of_ts, "penalty": 0.0})
+            res.gate_atoms = _gate_atoms
+            res.gate_atoms_json = json.dumps(_gate_atoms, ensure_ascii=False)
+            res.dump_reasons = f"{res.dump_reasons}; {_ev_msg}".strip("; ")
+            res.meta_verdict = "NEUTRAL"
+            res.stage = "WATCHLIST"
+            res.lifecycle_status = "NORMAL"
+            res.fit_action_guide = _ev_msg
+        else:
+            res.meta_verdict = "ACC"
+            res.stage = "ACCUMULATING"
     elif res.meta_score <= -2.0 or is_force_dist:
         res.meta_verdict = "DIST"
         res.stage = "DISTRIBUTING"
@@ -848,9 +1020,9 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
 
     # 4. 拟合生命周期状态判定与纠偏（纯特征驱动，彻底移除代币白/黑名单特权）
     if _v2_on:
-        _stake_ok_ultra = (not _stake_gate_on) or (res.stake_tier in ("PASS", "NOT_EVALUATED"))
-        _px_ok_ultra = (res.rolling_7d_ret_strict is None or res.rolling_7d_ret_strict > -8.0) and (res.drawdown_30d_pct is None or res.drawdown_30d_pct > -20.0)
-        if (not _low_cov) and (not _micro_veto_hit) and res.meta_score >= 7.0 and res.cex_flow_status in ("OUTFLOW_ACC", "NEUTRAL"):
+        _stake_ok_ultra = (not _stake_gate_on) or (res.stake_tier == "PASS" if _asof_eval else res.stake_tier in ("PASS", "NOT_EVALUATED"))
+        _px_ok_ultra = (not _incomplete_px_hit) and (res.rolling_7d_ret_strict is None or res.rolling_7d_ret_strict > -8.0) and (res.drawdown_30d_pct is None or res.drawdown_30d_pct > -20.0)
+        if (not _low_cov) and (not _micro_veto_hit) and (not _evidence_cap_hit) and res.meta_score >= 7.0 and res.cex_flow_status in ("OUTFLOW_ACC", "NEUTRAL"):
             if not is_breakdown and _stake_ok_ultra and _px_ok_ultra:
                 res.lifecycle_status = "ULTRA_ACC"
                 res.fit_action_guide = "现货分批建仓 / 中长线持有"
@@ -872,9 +1044,10 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     hist_scores = list(getattr(t, "hist_scores", []) or [])
     if not hist_scores and conn is not None:
         try:
+            _vf_q = _version_family_clause(conn, _v2_on)
             q_rows = conn.execute(
-                """SELECT meta_score FROM meta_snapshots
-                   WHERE chain = ? AND lower(token_address) = lower(?) AND scan_time < ?
+                f"""SELECT meta_score FROM meta_snapshots
+                   WHERE chain = ? AND lower(token_address) = lower(?) AND scan_time < ?{_vf_q}
                    ORDER BY scan_time DESC LIMIT 4""",
                 (t.chain, t.token_address, scan_time or "9999-12-31")
             ).fetchall()
@@ -898,7 +1071,7 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
     res.resilience_norm = norm_val if norm_val is not None else 0.5
 
     # 5. 置信度梯队评定与真实连续吸筹轮次透传
-    prev_consec = get_prev_consec_acc(conn, t.chain, t.token_address, before_scan_time=scan_time)
+    prev_consec = get_prev_consec_acc(conn, t.chain, t.token_address, before_scan_time=scan_time, version_family=("V2" if _v2_on else "V1"))
     res.consec_acc = prev_consec + 1 if res.meta_verdict == "ACC" else 0
     res.series_std = float(getattr(t, "series_std", 0.0) or 0.0)
     if _low_cov and res.meta_verdict != "DIST":
@@ -912,7 +1085,9 @@ def arbitrate(token: TokenEngineData, hop2_pct: float = 0.0, conn: sqlite3.Conne
             cex_flow_status="NEUTRAL" if (_v2_on and not any(a.get("code") == "CEX_QTY_INFLOW_PRESSURE" for a in _gate_atoms)) else res.cex_flow_status,
             price_ret=None if _v2_on else t.price_now_ret
         )
-        if _low_cap_hit and res.confidence_tier in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
+        if _evidence_cap_hit:
+            res.confidence_tier = "L3-Watch"
+        elif (_low_cap_hit or _incomplete_px_hit) and res.confidence_tier in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
             res.confidence_tier = "L2-Bet"
 
     # 校准分初值赋值（V2 破位已在 arbitrator 单次扣完 2.50~4.00，不再叠扣 -1.20）
