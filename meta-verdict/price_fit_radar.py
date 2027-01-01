@@ -195,6 +195,18 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
             lifecycle_status="NORMAL",
             action_guide="微仓分散吸筹(<1.0%)，仅观察不介入"
         )
+    _atom_codes_pfr = {a.get("code", "") for a in (getattr(res, "gate_atoms", None) or []) if isinstance(a, dict)}
+    if _v2_on and ("PENDING_PRICE_EVIDENCE" in _atom_codes_pfr or "QUOTE_STALE_24H" in _atom_codes_pfr):
+        return FitCalibrationResult(
+            token_address=res.token_address,
+            calibrated_score=round(max(0.0, res.meta_score), 2),
+            fit_delta=0.0,
+            consec_acc=consec,
+            score_sigma=sigma,
+            retention_7d=retention,
+            lifecycle_status="NORMAL",
+            action_guide=getattr(res, "fit_action_guide", "") or "价格证据缺失/过期，维持观察"
+        )
 
     delta = 0.0
     status = "NORMAL"
@@ -250,17 +262,39 @@ def calculate_fit_calibration(res, token_data, conn: sqlite3.Connection = None) 
         guide = "成本死亡螺旋预警，主力深水出货"
 
     # 3. 分歧度风险对冲 (实证 MDD IC=-0.2072)
+    _pen_div = 0.0
     if sigma >= 1.6:
-        pen = round(0.6 * (sigma - 1.6), 2)
-        delta -= pen
+        _pen_div = round(0.6 * (sigma - 1.6), 2)
+        delta -= _pen_div
         status = "HIGH_DIVERGENCE"
         guide = f"得分分歧拉锯(σ={sigma:.2f})，谨防暴跌回撤"
 
-    # 4. 极高分过热折返预警 (奥卡姆剃刀，实证 Q5 胜率折返 55.6% -> 47.8%)
+    # 4. 高分未满3轮分治：仅正涨幅可判 OVERHEATING；无正涨幅为 UNCONFIRMED_SPIKE 且不与 HIGH_DIVERGENCE 叠扣
     if res.meta_score >= 3.8 and consec < 3:
-        delta -= 0.80
-        status = "OVERHEATING"
-        guide = "高位动能衰竭，触发过热追高预警"
+        _r7_p = getattr(res, "rolling_7d_ret_strict", None)
+        _r24_p = getattr(res, "ret_24h_asof", None)
+        _asof_ev_p = bool(getattr(token_data, "asof_evaluated", False)) if token_data is not None else False
+        if _asof_ev_p:
+            _has_pos_surge = (_r7_p is not None and float(_r7_p) >= 25.0) or (_r24_p is not None and float(_r24_p) >= 15.0)
+        else:
+            _has_pos_surge = (_r7_p is not None and float(_r7_p) >= 25.0) or (price_ret is not None and float(price_ret) >= 50.0)
+        if _v2_on:
+            _extra = max(0.0, 0.80 - _pen_div)
+            delta -= _extra
+        else:
+            delta -= 0.80
+        if _has_pos_surge:
+            status = "OVERHEATING"
+            guide = "短期涨幅较大且高分未满3轮，警惕高位追高"
+        elif _v2_on:
+            if status == "HIGH_DIVERGENCE":
+                guide = f"{guide}·高分首现待确认"
+            else:
+                status = "NORMAL"
+                guide = "高分首现未满3轮待确认(UNCONFIRMED_SPIKE)"
+        else:
+            status = "OVERHEATING"
+            guide = "高位动能衰竭，触发过热追高预警"
         if getattr(res, "confidence_tier", "") in ("L1-Alpha", "L1-Squeeze", "L1-Special"):
             res.confidence_tier = "L2-Bet"
 

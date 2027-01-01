@@ -248,10 +248,12 @@ class TestP0P1Fixes1227(unittest.TestCase):
                     "INSERT INTO gecko_market_data VALUES (?,?,?,?,?,?,?,?,?)",
                     ("bsc", "0xnewpool", now_bj, 0.25, 100000, 50000, 0.5, 1000000, 1000000),
                 )
-                sconn.execute(
-                    "INSERT INTO gecko_market_data VALUES (?,?,?,?,?,?,?,?,?)",
-                    ("bsc", "0xmature", now_bj, 0.60, 200000, 80000, 0.4, 2000000, 2000000),
-                )
+                for _d_ago, _px in ((28, 0.55), (7, 0.58), (1, 0.59), (0, 0.60)):
+                    _ts = (datetime.now(BJ_TZ) - timedelta(days=_d_ago)).strftime("%Y-%m-%d %H:%M:%S")
+                    sconn.execute(
+                        "INSERT INTO gecko_market_data VALUES (?,?,?,?,?,?,?,?,?)",
+                        ("bsc", "0xmature", _ts, _px, 200000, 80000, 0.4, 2000000, 2000000),
+                    )
                 sconn.commit()
                 sconn.close()
 

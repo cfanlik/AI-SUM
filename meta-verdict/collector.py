@@ -128,6 +128,13 @@ class TokenEngineData:
     cex_qty_net_flow_usd:   float | None = None
     cex_val_drift_usd:      float | None = None
     cex_flow_basis:         str = "NOT_EVALUATED"
+    # P0-2 / P0-4: 主池唯一化、报价时效与缺测三态（默认 asof_evaluated=False 兼容旧合成单测）
+    asof_evaluated:         bool = False
+    avail_peak_dd_pct:      float | None = None
+    avail_span_days:        float | None = None
+    price_staleness:        str = "NOT_EVALUATED"
+    price_completeness:     str = "NOT_EVALUATED"
+    primary_pool:           str = "" 
 
 
 def get_connection() -> sqlite3.Connection:
@@ -409,15 +416,24 @@ def collect_all_tokens(conn: sqlite3.Connection, as_of_time: str | None = None) 
                 t.market_cap_usd = row_market["market_cap_usd"] or 0.0
                 t.fdv_usd = row_market["fdv_usd"] or 0.0
 
-            # P0-3: 同刻无穿越行情计算（绝不改写旧 t.price_now_ret 以保 P0 冻结零漂移）
+            # P0-2: 同主池无穿越行情真源（现价/储备/量能/V/L 锁定同一 primary_pool，防粉尘池抢占）
             try:
                 _asof_m = compute_asof_price_metrics(src_conn, t.chain, t.token_address, eff_as_of)
+                t.asof_evaluated = True
                 t.price_as_of_ts = _asof_m.get("price_as_of_ts")
                 t.ret_24h_asof = _asof_m.get("ret_24h_asof")
                 t.rolling_7d_ret_strict = _asof_m.get("rolling_7d_ret_strict")
                 t.drawdown_30d_pct = _asof_m.get("drawdown_30d_pct")
-                if (t.price_usd or 0.0) == 0.0 and _asof_m.get("price_as_of"):
+                t.avail_peak_dd_pct = _asof_m.get("avail_peak_dd_pct")
+                t.avail_span_days = _asof_m.get("avail_span_days")
+                t.price_staleness = _asof_m.get("price_staleness", "MISSING")
+                t.price_completeness = _asof_m.get("price_completeness", "MISSING")
+                t.primary_pool = _asof_m.get("primary_pool", "")
+                if _asof_m.get("price_as_of"):
                     t.price_usd = float(_asof_m["price_as_of"])
+                    t.reserve_usd = float(_asof_m.get("primary_reserve_usd") or t.reserve_usd or 0.0)
+                    t.volume_24h = float(_asof_m.get("primary_volume_24h") or t.volume_24h or 0.0)
+                    t.vl_ratio = float(_asof_m.get("primary_vl_ratio") or t.vl_ratio or 0.0)
             except Exception as _ea:
                 logger.debug("%s asof_price_metrics 计算跳过: %s", t.token_symbol, _ea)
 
@@ -874,6 +890,7 @@ def save_meta_result(conn: sqlite3.Connection, result: dict):
         ("cex_qty_net_flow_usd", "REAL DEFAULT NULL"),
         ("cex_val_drift_usd", "REAL DEFAULT NULL"),
         ("cex_flow_basis", "TEXT DEFAULT 'NOT_EVALUATED'"),
+        ("rule_version", "TEXT DEFAULT 'V1_LEGACY'"),
     ]:
         try:
             conn.execute(f"ALTER TABLE meta_snapshots ADD COLUMN {col} {typedef}")
@@ -941,6 +958,7 @@ def save_meta_result(conn: sqlite3.Connection, result: dict):
         "cex_qty_net_flow_usd": None,
         "cex_val_drift_usd": None,
         "cex_flow_basis": "NOT_EVALUATED",
+        "rule_version": "V1_LEGACY",
     }
     payload.update(result)
 
@@ -950,13 +968,13 @@ def save_meta_result(conn: sqlite3.Connection, result: dict):
          engine_hits, master_signal, opus_verdict, unified_signal, whale_level, cb_verdict, stage,
          confidence_tier, resilience_index, resilience_norm,
          master_score, opus_score, unified_score, whale_score, cb_score, hop2_score, dump_penalty, dump_reasons, price_now_ret, hold_delta_72h_pct, fresh_wallet_score, fresh_1_7d_count, fresh_1d_count, fresh_2d_count, fresh_3d_count, fresh_4_7d_count, fresh_1_7d_hold_pct, sybil_pattern, fit_score_delta, calibrated_score, lifecycle_status, fit_action_guide,
-         chain_flow_score, chain_flow_verdict, opus_scale_tag, price_drawdown_gate, gate_source, price_ref_date, price_ref_age_days, rolling_7d_ret, hold_delta_72h_cst_pct, hold_delta_72h_clean_pct, cohort_inter_cnt, gate_atoms_json, price_as_of_ts, ret_24h_asof, rolling_7d_ret_strict, drawdown_30d_pct, shadow_gate_status, shadow_verdict_v2, cex_qty_net_flow_usd, cex_val_drift_usd, cex_flow_basis)
+         chain_flow_score, chain_flow_verdict, opus_scale_tag, price_drawdown_gate, gate_source, price_ref_date, price_ref_age_days, rolling_7d_ret, hold_delta_72h_cst_pct, hold_delta_72h_clean_pct, cohort_inter_cnt, gate_atoms_json, price_as_of_ts, ret_24h_asof, rolling_7d_ret_strict, drawdown_30d_pct, shadow_gate_status, shadow_verdict_v2, cex_qty_net_flow_usd, cex_val_drift_usd, cex_flow_basis, rule_version)
         VALUES (:scan_time, :chain, :token_address, :token_symbol, :meta_score, :meta_score_smooth, :meta_verdict,
                 :engine_hits, :master_signal, :opus_verdict, :unified_signal, :whale_level,
                 :cb_verdict, :stage,
                 :confidence_tier, :resilience_index, :resilience_norm,
                 :master_score, :opus_score, :unified_score, :whale_score, :cb_score, :hop2_score, :dump_penalty, :dump_reasons, :price_now_ret, :hold_delta_72h_pct, :fresh_wallet_score, :fresh_1_7d_count, :fresh_1d_count, :fresh_2d_count, :fresh_3d_count, :fresh_4_7d_count, :fresh_1_7d_hold_pct, :sybil_pattern, :fit_score_delta, :calibrated_score, :lifecycle_status, :fit_action_guide,
-                :chain_flow_score, :chain_flow_verdict, :opus_scale_tag, :price_drawdown_gate, :gate_source, :price_ref_date, :price_ref_age_days, :rolling_7d_ret, :hold_delta_72h_cst_pct, :hold_delta_72h_clean_pct, :cohort_inter_cnt, :gate_atoms_json, :price_as_of_ts, :ret_24h_asof, :rolling_7d_ret_strict, :drawdown_30d_pct, :shadow_gate_status, :shadow_verdict_v2, :cex_qty_net_flow_usd, :cex_val_drift_usd, :cex_flow_basis)
+                :chain_flow_score, :chain_flow_verdict, :opus_scale_tag, :price_drawdown_gate, :gate_source, :price_ref_date, :price_ref_age_days, :rolling_7d_ret, :hold_delta_72h_cst_pct, :hold_delta_72h_clean_pct, :cohort_inter_cnt, :gate_atoms_json, :price_as_of_ts, :ret_24h_asof, :rolling_7d_ret_strict, :drawdown_30d_pct, :shadow_gate_status, :shadow_verdict_v2, :cex_qty_net_flow_usd, :cex_val_drift_usd, :cex_flow_basis, :rule_version)
     """, payload)
     _sync_token_lifecycle_atomic(conn, payload)
     conn.commit()

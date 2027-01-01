@@ -2336,7 +2336,7 @@ def main():
     profile_md = coin_profile(bt_data, mig_data, ts_data, sumdb, liq_data, dt_map=dt_map)
 
     # P-DB: 写入 token_history
-    saved = save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data, dt_map=dt_map)
+    saved = save_token_history(sumdb, bt_data, mig_data, ts_data, liq_data, dt_map=dt_map, batch_scan_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     print(f"  [DB] token_history 写入 {saved} 行")
 
     # 组装报告

@@ -432,7 +432,7 @@ def _run_one_mode(
                     if "FROM meta_snapshots" in sql and "scan_time <=" in sql:
                         sql = sql.replace("scan_time <=", "scan_time <")
                     return self._c.execute(sql, params)
-            trend = ta.analyze_trend(_PreInsertConn(sum_c, scan_time), all_r, scan_time)
+            trend = ta.analyze_trend(_PreInsertConn(sum_c, scan_time), all_r, scan_time, version_family=("V2" if v2_on else "V1"))
 
         for r in all_r:
             k = (r.chain.lower(), r.token_address.lower())

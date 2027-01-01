@@ -183,7 +183,15 @@ def generate_report(
         _dd30 = getattr(r, "drawdown_30d_pct", None)
         _r24_s = f"{_r24:+.1f}%" if _r24 is not None else "N/A"
         _r7_s = f"{_r7s:+.1f}%" if _r7s is not None else "N/A"
-        _dd30_s = f"{_dd30:+.1f}%" if _dd30 is not None else "N/A"
+        _avail_dd = getattr(r, "avail_peak_dd_pct", None)
+        _avail_sp = getattr(r, "avail_span_days", None)
+        _stale_tag = " STALE_24H" if getattr(r, "price_staleness", "") == "STALE_24H" else ""
+        if _dd30 is not None:
+            _dd30_s = f"30dDD:{_dd30:+.1f}%{_stale_tag}"
+        elif _avail_dd is not None and _avail_sp is not None:
+            _dd30_s = f"availDD({_avail_sp:.0f}d):{_avail_dd:+.1f}%{_stale_tag}"
+        else:
+            _dd30_s = f"30dDD:N/A{_stale_tag}"
         ret_val = getattr(r, "price_now_ret", None)
         _ref_d = getattr(r, "price_ref_date", None)
         _ref_age = getattr(r, "price_ref_age_days", None)
